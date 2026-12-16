@@ -783,7 +783,17 @@ class Coordinator:
         return redact(text, self._secrets)
 
     def _clean_model[M: (GateResult, VerificationReport)](self, model: M) -> M:
-        return type(model).model_validate_json(self._clean(model.model_dump_json()))
+        # Redact decoded strings so a token cannot consume JSON delimiters.
+        def clean(value: object) -> object:
+            if isinstance(value, str):
+                return self._clean(value)
+            if isinstance(value, list):
+                return [clean(item) for item in value]
+            if isinstance(value, dict):
+                return {self._clean(key): clean(item) for key, item in value.items()}
+            return value
+
+        return type(model).model_validate_json(json.dumps(clean(model.model_dump(mode="json"))))
 
 
 class StepControl:

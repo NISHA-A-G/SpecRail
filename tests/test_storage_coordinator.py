@@ -904,6 +904,33 @@ async def test_worker_exception_pauses_and_preserves_work(
         assert h.world.files["src/orders_api/service.py"] == "WIP\n"
 
 
+async def test_inspect_run_redacts_credentials_without_corrupting_evidence(
+    project_config: ProjectConfig, sample_plan: Plan, tmp_path: Path
+) -> None:
+    async with harness(project_config, sample_plan, tmp_path) as h:
+        h.verifier.gate_override = lambda step: GateResult(
+            outcome="infra_error",
+            stage="focused",
+            summary="Authorization: Bearer private-value",
+            pause_reason=PauseReason.INFRA_UNAVAILABLE,
+            focused=VerificationReport(
+                exitstatus=2,
+                collected=(),
+                collect_errors=(
+                    CollectionError(nodeid="tests/a.py", longrepr="token=secret-value"),
+                ),
+                outcomes={},
+            ),
+        )
+        run_id = await h.start()
+        assert await h.settle(run_id) == RunState.PAUSED
+        evidence = await h.coord.inspect_run(InspectRunRequest(run_id=run_id))
+        attempt = evidence.attempts[0]
+        assert attempt.summary == "Authorization: [redacted]"
+        assert attempt.focused is not None
+        assert attempt.focused.collect_errors[0].longrepr == "token=[redacted]"
+
+
 async def test_inspect_run_paginates_and_redacts(
     project_config: ProjectConfig, sample_plan: Plan, tmp_path: Path
 ) -> None:
