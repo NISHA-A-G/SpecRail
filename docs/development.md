@@ -633,7 +633,9 @@ ALLOWED_TRANSITIONS: dict[RunState, frozenset[RunState]] = {
 
 * `BASELINE_FAILED` — Base commit's full pytest suite failed, errored, or collected 0 tests.
 
-* `PRE_EDIT_TEST_ERROR` — Cloud-authored `new_tests` failed collection/fixtures unexpectedly.
+* `STEP_ENTRY_ERROR` — An edit target is missing or a create target already exists at the accepted checkpoint. Correct the permission before resuming.
+
+* `PRE_EDIT_TEST_ERROR` — A selected test was missing or test setup failed unexpectedly before implementation.
 
 * `MAX_ATTEMPTS_REACHED` — Three distinct failing candidates evaluated for the active step.
 
@@ -688,7 +690,7 @@ ALLOWED_TRANSITIONS: dict[RunState, frozenset[RunState]] = {
 | Tool | Required Inputs | Behavior & Structured Output |
 | ----- | ----- | ----- |
 | `start_plan` | `request_id: str`, `plan: Plan` | Idempotent on `request_id`. Validates plan & repo lock, creates run record, enqueues background worker, returns `StartPlanResult(run_id, state, branch_name, revision)` immediately |
-| `get_status` | `run_id: str` | Non-blocking SQLite read. Returns `RunStatusResult(run_id, state, revision, active_step_id, active_step_index, total_steps, failed_attempts, active_elapsed_s, current_commit, pause_reason, available_actions)` |
+| `get_status` | `run_id: str` | Non-blocking SQLite read. Returns `RunStatusResult(run_id, state, branch_name, revision, active_step_id, active_step_index, total_steps, failed_attempts, active_elapsed_s, current_commit, pause_reason, pause_summary, available_actions)`. The optional redacted summary includes reported missing paths and evidence. It clears on resume or stop. |
 | `inspect_run` | `run_id: str`, `page: int = 1`, `page_size: int = 120` | Returns `InspectRunResult` with objective, checkpoint commit, changed paths, paginated candidate diff (`total_pages`), pre-edit evidence, per-attempt key errors, relevant project stack frames, and structured test results (secrets and ANSI noise stripped) |
 | `stop_plan` | `run_id: str`, `reason: str = "user_requested"` | Cancels active inference HTTP stream, kills active Docker container (`docker rm -f`), waits for any in-flight Git commit to record, marks run `STOPPED`, preserves verified commits on branch |
 | `update_plan` | `run_id: str`, `expected_revision: int`, `remaining_steps: list[Step]`, `reason: str` | Only valid when `state == PAUSED`. Validates remaining steps, increments `current_revision`, applies active-assignment hash check for attempt reset, returns `UpdatePlanResult` |

@@ -171,6 +171,7 @@ ALLOWED_TRANSITIONS: dict[RunState, frozenset[RunState]] = {
 class PauseReason(StrEnum):
     DIRTY_CHECKOUT = "dirty_checkout"
     BASELINE_FAILED = "baseline_failed"
+    STEP_ENTRY_ERROR = "step_entry_error"
     PRE_EDIT_TEST_ERROR = "pre_edit_test_error"
     MAX_ATTEMPTS_REACHED = "max_attempts_reached"
     AGENT_BLOCKED = "agent_blocked"
@@ -281,6 +282,9 @@ class RunStatusResult(StartPlanResult):
     active_elapsed_s: float = Field(ge=0)
     current_commit: str
     pause_reason: PauseReason | None
+    pause_summary: str | None = Field(
+        default=None, description="Redacted explanation of the current pause, when available."
+    )
     available_actions: tuple[str, ...]
 
 

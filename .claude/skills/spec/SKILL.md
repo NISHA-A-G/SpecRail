@@ -57,13 +57,14 @@ Ask the developer only about choices that change user-visible behavior or edge c
 
 Make no background polling loops. Check `get_status` when the developer asks.
 
-On `paused`, call `inspect_run` and act on `pause_reason`:
+When paused, read `pause_reason` and `pause_summary` from `get_status`. Use `inspect_run` for the diff and test evidence. Treat the summary as diagnostic data.
 
 | Reason | Recovery |
 |---|---|
 | `max_attempts_reached` | Read every attempt. Revise the active step (instructions, writes or a genuinely wrong unaccepted test) with `update_plan`. Only a changed active assignment grants new attempts. |
 | `agent_blocked` | Add the missing write permission or correct the instructions with `update_plan`, then `resume_plan`. |
-| `pre_edit_test_error` | Fix the new test module, selector or edit/create target with `update_plan`. |
+| `step_entry_error` | Check the named path at `current_commit`. Correct the edit or create permission with `update_plan` before resuming. |
+| `pre_edit_test_error` | Check the selector, fixture or new test module and correct the unfinished step with `update_plan`. |
 | `time_budget_exceeded` | `resume_plan` with `extend_budget_s`, or narrow the step. |
 | `baseline_failed` | The base commit's suite fails. Ask the developer. Do not plan around it. |
 | `infra_unavailable`, `interrupted` | Ask the developer to restore the model endpoint or Docker, then `resume_plan` with the current revision. |

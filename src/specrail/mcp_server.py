@@ -98,7 +98,7 @@ def build_server(coordinator: Coordinator) -> MCPServer[Coordinator]:
 
     @server.tool(structured_output=True)
     async def get_status(run_id: str) -> RunStatusResult:
-        """Return the run state, active step, attempts, elapsed time and next actions."""
+        """Return state, step, attempts, elapsed time, pause reason and summary, and next actions."""
 
         async def status() -> RunStatusResult:
             return coordinator.get_status(run_id)

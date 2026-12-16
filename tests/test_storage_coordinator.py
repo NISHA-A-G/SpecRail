@@ -533,7 +533,7 @@ async def test_start_is_idempotent_and_reservation_blocks_competitors(
             await h.coord.start_plan(changed)
         assert await h.settle(first.run_id) == RunState.PAUSED
         assert h.coord.get_status(first.run_id).pause_reason == PauseReason.AGENT_BLOCKED
-        summary = h.coord.pause_summary(first.run_id) or ""
+        summary = h.coord.get_status(first.run_id).pause_summary or ""
         assert "src/orders_api/adapter.py" in summary and "adapter.export" in summary
         with pytest.raises(CoordinatorError, match="already active or paused"):
             await h.start()
@@ -672,11 +672,50 @@ async def test_third_failure_pauses_and_only_active_revision_grants_attempts(
         h.runner.candidates["listing-v2"] = ["GOOD"]
         resumed = await h.coord.resume_plan(ResumePlanRequest(run_id=run_id, expected_revision=3))
         assert resumed.state == RunState.PREPARING
+        assert resumed.pause_summary is None
         assert await h.settle(run_id) == RunState.SUCCEEDED
         assert len(h.world.run_commits) == 2
 
         # Restoring the exhausted assignment cannot unlock a fourth attempt for it.
         assert h.storage.failed_count(run_id, sample_plan.steps[0].assignment_hash()) == 3
+
+
+@pytest.mark.parametrize(
+    ("operation", "message"), [("edit", "missing"), ("create", "already exists")]
+)
+async def test_checkpoint_path_conflict_pauses_before_tests_or_inference(
+    project_config: ProjectConfig,
+    sample_plan: Plan,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    message: str,
+) -> None:
+    path = "src/orders_api/target.py"
+    plan = with_step(sample_plan, 0, writes=[{"path": path, "operation": operation}])
+    async with harness(project_config, plan, tmp_path) as h:
+        original = h.world.file_exists
+
+        async def changed_target(repo: Path, commit: str, candidate: str) -> bool:
+            if candidate == path:
+                # Submission sees a valid target. Step entry sees a conflicting checkpoint.
+                return (operation == "create") if h.world.files else (operation == "edit")
+            return await original(repo, commit, candidate)
+
+        monkeypatch.setattr(h.world, "file_exists", changed_target)
+        run_id = await h.start()
+        assert await h.settle(run_id) == RunState.PAUSED
+        status = h.coord.get_status(run_id)
+        assert status.pause_reason == PauseReason.STEP_ENTRY_ERROR
+        assert (
+            status.pause_summary
+            and path in status.pause_summary
+            and message in status.pause_summary
+        )
+        assert status.failed_attempts == 0 and not h.runner.calls
+        assert plan.steps[0].new_tests[0].path not in h.world.files
+        stopped = await h.coord.stop_plan(StopPlanRequest(run_id=run_id))
+        assert stopped.pause_reason is None and stopped.pause_summary is None
 
 
 async def test_baseline_and_pre_edit_failures_pause_before_inference(
@@ -861,8 +900,35 @@ async def test_worker_exception_pauses_and_preserves_work(
         run_id = await h.start()
         assert await h.settle(run_id) == RunState.PAUSED
         assert h.coord.get_status(run_id).pause_reason == PauseReason.INFRA_UNAVAILABLE
-        assert "refused" in (h.coord.pause_summary(run_id) or "")
+        assert "refused" in (h.coord.get_status(run_id).pause_summary or "")
         assert h.world.files["src/orders_api/service.py"] == "WIP\n"
+
+
+async def test_inspect_run_redacts_credentials_without_corrupting_evidence(
+    project_config: ProjectConfig, sample_plan: Plan, tmp_path: Path
+) -> None:
+    async with harness(project_config, sample_plan, tmp_path) as h:
+        h.verifier.gate_override = lambda step: GateResult(
+            outcome="infra_error",
+            stage="focused",
+            summary="Authorization: Bearer private-value",
+            pause_reason=PauseReason.INFRA_UNAVAILABLE,
+            focused=VerificationReport(
+                exitstatus=2,
+                collected=(),
+                collect_errors=(
+                    CollectionError(nodeid="tests/a.py", longrepr="token=secret-value"),
+                ),
+                outcomes={},
+            ),
+        )
+        run_id = await h.start()
+        assert await h.settle(run_id) == RunState.PAUSED
+        evidence = await h.coord.inspect_run(InspectRunRequest(run_id=run_id))
+        attempt = evidence.attempts[0]
+        assert attempt.summary == "Authorization: [redacted]"
+        assert attempt.focused is not None
+        assert attempt.focused.collect_errors[0].longrepr == "token=[redacted]"
 
 
 async def test_inspect_run_paginates_and_redacts(
@@ -981,4 +1047,26 @@ async def test_mcp_tools_start_status_and_reject_invalid_plans(
             },
         )
         assert stale.is_error and "paused" in json.dumps(stale.model_dump())
+
+        async def blocked(step: Step, control: StepControlProtocol) -> StepExecutionOutcome:
+            return StepExecutionOutcome(
+                summary="\x1b[31mMissing permission\x1b[0m",
+                pause_reason=PauseReason.AGENT_BLOCKED,
+                missing_paths=("src/orders_api/adapter.py",),
+                evidence="service.py:12 Authorization: Bearer private-value",
+            )
+
+        runner.custom = blocked
+        started = await client.call_tool("start_plan", {"request_id": "r2", "plan": plan_json})
+        assert started.structured_content is not None
+        run_id = started.structured_content["run_id"]
+        with anyio.fail_after(10):
+            await coord.wait_for_worker(run_id)
+        paused = await client.call_tool("get_status", {"run_id": run_id})
+        assert paused.structured_content is not None
+        assert paused.structured_content["pause_reason"] == "agent_blocked"
+        summary = paused.structured_content["pause_summary"]
+        assert "Missing permission" in summary and "src/orders_api/adapter.py" in summary
+        assert "service.py:12" in summary and "[redacted]" in summary
+        assert "private-value" not in summary and "\x1b" not in summary
     storage.close()

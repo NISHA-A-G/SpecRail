@@ -1,9 +1,11 @@
 import json
-from pathlib import Path
+import tomllib
+from pathlib import Path, PureWindowsPath
 
 import pytest
 from pydantic import ValidationError
 
+from conftest import render_config
 from specrail.config import ProjectConfig, load_config
 from specrail.schemas import (
     ALLOWED_TRANSITIONS,
@@ -82,6 +84,11 @@ def test_assignment_identity(sample_step: Step) -> None:
 def test_invalid_step(sample_step: Step, change: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         Step.model_validate_json(json.dumps(sample_step.model_dump(mode="json") | change))
+
+
+def test_windows_fixture_path_round_trips_through_toml() -> None:
+    repo = PureWindowsPath(r"C:\Users\tester\new project\orders_api")
+    assert PureWindowsPath(tomllib.loads(render_config(repo))["repo_path"]) == repo
 
 
 def test_config_environment(config_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
