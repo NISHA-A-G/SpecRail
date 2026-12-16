@@ -1,0 +1,643 @@
+"""Agent loop, tool guards and inference parsing. No model, Docker or network required."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import os
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+
+import httpx2
+import openai
+import pytest
+
+from specrail.agent import Agent, Conversation, LocalStepControl, build_brief
+from specrail.cli import QUALIFY_STEP, RECOVERY_TEST
+from specrail.config import ProjectConfig
+from specrail.inference import Completion, InferenceClient, InferenceError, Message, ToolCall
+from specrail.schemas import (
+    GateResult,
+    PauseReason,
+    Step,
+    UsageEvent,
+    VerificationReport,
+    WriteOperation,
+    WritePermission,
+)
+from specrail.tools import TOOL_SPECS, ToolContext, ToolDispatcher, is_excluded
+from specrail.verifier import Verifier
+from test_workspace_verifier import (
+    MIN_TOTAL_IMPLEMENTATION,
+    HostRunner,
+    make_config,
+    make_worktree,
+)
+
+EMPTY_REPORT = VerificationReport(exitstatus=0, collected=(), collect_errors=(), outcomes={})
+
+# ---------------------------------------------------------------- fakes
+
+
+class NullControl:
+    def __init__(self) -> None:
+        self.usage: list[UsageEvent] = []
+        self.verifies = 0
+
+    async def verify(self, summary: str) -> GateResult:
+        self.verifies += 1
+        return GateResult(outcome="no_change", stage="scope", summary="none")
+
+    async def record_usage(self, event: UsageEvent) -> None:
+        self.usage.append(event)
+
+
+_ids = iter(range(1_000_000))
+
+
+def call(name: str, **arguments: Any) -> Completion:
+    return calls((name, arguments))
+
+
+def calls(*items: tuple[str, dict[str, Any]]) -> Completion:
+    return Completion(
+        content="",
+        tool_calls=[ToolCall(f"call_{next(_ids)}", n, json.dumps(a)) for n, a in items],
+        finish_reason="tool_calls",
+        prompt_tokens=100,
+        completion_tokens=10,
+        duration_ms=5,
+        usage_reported=True,
+    )
+
+
+def prose(text: str) -> Completion:
+    return Completion(text, [], "stop", 100, 10, 5, True)
+
+
+Script = list[Completion | Callable[[list[Message]], Completion] | Exception]
+
+
+class ScriptedClient(InferenceClient):
+    def __init__(self, config: ProjectConfig, script: Script) -> None:
+        self.config = config.inference
+        self.script = list(script)
+        self.requests: list[list[Message]] = []
+
+    async def complete(
+        self, messages: list[Message], tools: list[dict[str, Any]] | None = None
+    ) -> Completion:
+        self.requests.append(copy.deepcopy(messages))
+        if not self.script:
+            raise AssertionError("model script exhausted")
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item(messages) if callable(item) else item
+
+
+async def dispatcher_for(
+    tmp_path: Path, step: Step = QUALIFY_STEP
+) -> tuple[ToolDispatcher, Path, ProjectConfig]:
+    cfg, workspace, worktree, base = await make_worktree(tmp_path)
+    await workspace.materialize_new_tests(worktree, step)
+    ctx = ToolContext(cfg, workspace, worktree, step, base, NullControl())
+    return ToolDispatcher(ctx), worktree, cfg
+
+
+def edit_args(rel: str, *pairs: tuple[str, str]) -> dict[str, Any]:
+    return {
+        "path": rel,
+        "operation": "edit",
+        "edits": [{"old_str": old, "new_str": new} for old, new in pairs],
+    }
+
+
+# ---------------------------------------------------------------- tool guards
+
+
+async def test_protected_and_undeclared_writes_are_rejected(tmp_path: Path) -> None:
+    tools, worktree, _ = await dispatcher_for(tmp_path)
+    before = {
+        p: p.read_bytes() for p in worktree.rglob("*") if p.is_file() and ".git" not in p.parts
+    }
+    attempts = [
+        edit_args("tests/test_orders.py", ("def", "def ")),
+        {"path": "tests/test_qualify_min_total.py", "operation": "create", "content": "x=1\n"},
+        {"path": "../escape.py", "operation": "create", "content": "x=1\n"},
+        {"path": "/etc/passwd", "operation": "create", "content": "x=1\n"},
+        edit_args("src/orders_api/time_utils.py", ("UTC", "UTC ")),
+        edit_args("pyproject.toml", ("[project]", "[tool]")),
+        {"path": "src/orders_api/new.py", "operation": "create", "content": "x=1\n"},
+        {"path": "src/orders_api/service.py", "operation": "create", "content": "x=1\n"},
+    ]
+    for args in attempts:
+        result = await tools.dispatch("edit", json.dumps(args))
+        assert result.error and not result.edited, args
+    after = {
+        p: p.read_bytes() for p in worktree.rglob("*") if p.is_file() and ".git" not in p.parts
+    }
+    assert after == before
+    assert not (tmp_path / "escape.py").exists()
+
+
+async def test_symlink_escape_is_rejected(tmp_path: Path) -> None:
+    outside = tmp_path / "outside.py"
+    outside.write_text("secret = 1\n")
+    step = QUALIFY_STEP.model_copy(
+        update={
+            "writes": (
+                WritePermission(path="src/orders_api/link.py", operation=WriteOperation.CREATE),
+            )
+        }
+    )
+    tools, worktree, _ = await dispatcher_for(tmp_path, step)
+    try:
+        os.symlink(outside, worktree / "src/orders_api/link.py")
+    except OSError:
+        pytest.skip("symlinks unavailable on this host")
+    result = await tools.dispatch(
+        "edit",
+        json.dumps({"path": "src/orders_api/link.py", "operation": "create", "content": "x"}),
+    )
+    assert result.error
+    read = await tools.dispatch("read", json.dumps({"path": "src/orders_api/link.py"}))
+    assert read.error and "secret" not in read.content
+    assert outside.read_text() == "secret = 1\n"
+
+
+async def test_edit_batches_are_all_or_nothing(tmp_path: Path) -> None:
+    tools, worktree, _ = await dispatcher_for(tmp_path)
+    target = worktree / "src/orders_api/service.py"
+    original = target.read_bytes()
+    ambiguous = edit_args(
+        "src/orders_api/service.py",
+        ("EXPORT_BATCH_SIZE = 50", "EXPORT_BATCH_SIZE = 25"),
+        ("order", "ORDER"),
+    )
+    result = await tools.dispatch("edit", json.dumps(ambiguous))
+    assert result.error and "matches" in result.content
+    missing = edit_args("src/orders_api/service.py", ("EXPORT_BATCH_SIZE = 50", "x"), ("nope", "y"))
+    assert "not found" in (await tools.dispatch("edit", json.dumps(missing))).content
+    overlap = edit_args(
+        "src/orders_api/service.py", ("EXPORT_BATCH_SIZE = 50", "a"), ("_SIZE = 50", "b")
+    )
+    assert "overlap" in (await tools.dispatch("edit", json.dumps(overlap))).content
+    assert target.read_bytes() == original
+
+    good = edit_args(
+        "src/orders_api/service.py",
+        ("EXPORT_BATCH_SIZE = 50", "EXPORT_BATCH_SIZE = 25"),
+        ('CSV_COLUMNS = ("id",', 'CSV_COLUMNS = (\n    "id",'),
+    )
+    result = await tools.dispatch("edit", json.dumps(good))
+    assert result.edited and "+EXPORT_BATCH_SIZE = 25" in result.content
+    text = target.read_text()
+    assert "EXPORT_BATCH_SIZE = 25" in text and 'CSV_COLUMNS = (\n    "id",' in text
+
+
+async def test_create_then_edit_within_step(tmp_path: Path) -> None:
+    step = QUALIFY_STEP.model_copy(
+        update={
+            "writes": (
+                *QUALIFY_STEP.writes,
+                WritePermission(
+                    path="src/orders_api/filters/minimum.py", operation=WriteOperation.CREATE
+                ),
+            )
+        }
+    )
+    tools, worktree, _ = await dispatcher_for(tmp_path, step)
+    rel = "src/orders_api/filters/minimum.py"
+    assert (
+        "does not exist"
+        in (await tools.dispatch("edit", json.dumps(edit_args(rel, ("a", "b"))))).content
+    )
+    created = await tools.dispatch(
+        "edit", json.dumps({"path": rel, "operation": "create", "content": "LIMIT = 1\n"})
+    )
+    assert created.edited, created.content
+    edited = await tools.dispatch("edit", json.dumps(edit_args(rel, ("LIMIT = 1", "LIMIT = 2"))))
+    assert edited.edited
+    assert (worktree / rel).read_text() == "LIMIT = 2\n"
+    diff = await tools.dispatch("diff", "{}")
+    assert "+LIMIT = 2" in diff.content
+    assert "test_qualify" not in diff.content
+
+
+async def test_invalid_arguments_are_free_tool_errors(tmp_path: Path) -> None:
+    tools, _, _ = await dispatcher_for(tmp_path)
+    for name, raw in [
+        ("read", "{not json"),
+        ("read", "[]"),
+        ("read", json.dumps({"path": "src", "bogus": 1})),
+        ("search", json.dumps({"query": ""})),
+        ("explode", "{}"),
+        ("edit", json.dumps({"path": "src/orders_api/service.py", "operation": "edit"})),
+    ]:
+        result = await tools.dispatch(name, raw)
+        assert result.error and result.content.startswith("ERROR"), (name, raw)
+    assert isinstance(tools.ctx.control, NullControl) and tools.ctx.control.verifies == 0
+
+
+async def test_search_and_read_respect_exclusions(tmp_path: Path) -> None:
+    tools, worktree, _ = await dispatcher_for(tmp_path)
+    (worktree / ".env").write_text("API_TOKEN=fetch_page-secret\n")
+    found = await tools.dispatch("search", json.dumps({"query": "fetch_page"}))
+    assert "src/orders_api/repository.py:" in found.content
+    assert "src/orders_api/service.py:" in found.content  # the unlisted caller
+    assert "secret" not in found.content
+    paged = await tools.dispatch("search", json.dumps({"query": "def ", "max_results": 2}))
+    assert "offset=2" in paged.content
+    by_path = await tools.dispatch("search", json.dumps({"query": "time_utils"}))
+    assert "src/orders_api/time_utils.py (path match)" in by_path.content
+
+    read = await tools.dispatch(
+        "read", json.dumps({"path": "src/orders_api/service.py", "start_line": 15, "end_line": 17})
+    )
+    assert read.content.splitlines()[1].startswith("L15: ")
+    assert "lines 15-17 of" in read.content
+    for blocked in (".env", ".git/config", "src/../.env"):
+        assert (await tools.dispatch("read", json.dumps({"path": blocked}))).error
+    listing = await tools.dispatch("read", json.dumps({"path": "src/orders_api"}))
+    assert "src/orders_api/schemas.py" in listing.content
+    new_test = await tools.dispatch("read", json.dumps({"path": "tests/test_qualify_min_total.py"}))
+    assert "min_total_cents" in new_test.content
+    assert (
+        is_excluded("deploy/id_rsa")
+        and is_excluded("a/.env.local")
+        and not is_excluded("src/env.py")
+    )
+
+
+async def test_blocked_reports_missing_paths(tmp_path: Path) -> None:
+    tools, _, _ = await dispatcher_for(tmp_path)
+    result = await tools.dispatch(
+        "blocked",
+        json.dumps(
+            {
+                "reason": "exporter bypasses the query",
+                "missing_paths": ["src/orders_api/adapter.py"],
+                "evidence": "service.py:40",
+            }
+        ),
+    )
+    assert result.terminal and result.outcome is not None
+    assert result.outcome.pause_reason == PauseReason.AGENT_BLOCKED
+    assert result.outcome.missing_paths == ("src/orders_api/adapter.py",)
+
+
+def test_tool_specs_are_flat() -> None:
+    assert [t["function"]["name"] for t in TOOL_SPECS] == [
+        "search",
+        "read",
+        "edit",
+        "diff",
+        "verify",
+        "blocked",
+    ]
+    text = json.dumps(TOOL_SPECS)
+    assert "$ref" not in text and "anyOf" not in text
+
+
+# ---------------------------------------------------------------- agent loop
+
+
+def scripted_implementation() -> Script:
+    """Discover the caller, edit three files, fail a check, resubmit, repair, pass."""
+    service = MIN_TOTAL_IMPLEMENTATION["src/orders_api/service.py"]
+    repository = MIN_TOTAL_IMPLEMENTATION["src/orders_api/repository.py"]
+    schemas = MIN_TOTAL_IMPLEMENTATION["src/orders_api/schemas.py"]
+    return [
+        prose("I will look around first."),
+        call("search", query="fetch_page"),
+        call("read", path="src/orders_api/service.py"),
+        call("edit", **edit_args("tests/test_qualify_min_total.py", ("5000", "1"))),
+        call("edit", path="src/orders_api/schemas.py", operation="edit"),
+        calls(
+            ("edit", edit_args("src/orders_api/schemas.py", *schemas)),
+            ("edit", edit_args("src/orders_api/repository.py", *repository)),
+        ),
+        call("edit", **edit_args("src/orders_api/service.py", *service)),
+        call("verify", summary="filter before pagination"),
+        call("verify", summary="same candidate again"),
+        call(
+            "edit",
+            **edit_args(
+                "src/orders_api/schemas.py",
+                (
+                    "        if self.page < 1:\n",
+                    "        if self.min_total_cents is not None and self.min_total_cents < 0:\n"
+                    '            raise ValueError("min_total_cents cannot be negative")\n'
+                    "        if self.page < 1:\n",
+                ),
+            ),
+        ),
+        prose("Done: validation added."),  # prose with changes triggers verification
+    ]
+
+
+async def test_agent_recovers_from_failed_check_and_passes(tmp_path: Path) -> None:
+    cfg, workspace, worktree, base = await make_worktree(tmp_path)
+    verifier = Verifier(cfg, runner=HostRunner(), workspace=workspace)
+    baseline = await verifier.run_baseline(worktree)
+    await workspace.materialize_new_tests(worktree, QUALIFY_STEP)
+    pre_edit = await verifier.run_pre_edit(worktree, QUALIFY_STEP)
+
+    async def reveal(control: LocalStepControl) -> None:
+        revised = QUALIFY_STEP.model_copy(
+            update={"new_tests": (*QUALIFY_STEP.new_tests, RECOVERY_TEST)}
+        )
+        await workspace.materialize_new_tests(worktree, revised)
+        control.step = revised
+        control.protected_hashes = await workspace.snapshot_protected_hashes(worktree)
+
+    control = LocalStepControl(
+        verifier=verifier,
+        workspace=workspace,
+        worktree=worktree,
+        step=QUALIFY_STEP,
+        protected_hashes=await workspace.snapshot_protected_hashes(worktree),
+        baseline_passed=baseline.passed_ids,
+        checkpoint=base,
+        before_first_gate=reveal,
+    )
+    client = ScriptedClient(cfg, scripted_implementation())
+    outcome = await Agent(cfg, client=client, workspace=workspace).run_step(
+        "run", "goal text", (), control, QUALIFY_STEP, worktree, "", pre_edit, 600
+    )
+
+    assert outcome.pause_reason is None, outcome
+    assert [g.outcome for _, g in control.attempts] == ["failed", "passed"]
+    assert control.failed_attempts == 1  # the identical resubmission was free
+    assert len(control.usage) == 11 and not client.script
+    transcript = client.requests[-1]
+    tool_text = [m["content"] for m in transcript if m["role"] == "tool"]
+    assert any("src/orders_api/service.py:" in t for t in tool_text)
+    assert any("not in this step's write permissions" in t for t in tool_text)
+    assert any(t.startswith("ERROR: edit requires") for t in tool_text)
+    assert any("test_negative_minimum_is_rejected" in t for t in tool_text)
+    assert any("Identical to an earlier candidate" in t for t in tool_text)
+    reminders = [m["content"] for m in transcript if m["role"] == "user"][1:]
+    assert reminders[0].startswith("No files have changed yet")
+    brief = client.requests[0][1]["content"]
+    assert QUALIFY_STEP.objective in brief and "test_min_total_filters_before_pagination" in brief
+    assert "def test_pagination" in brief  # existing test body inlined
+    assert RECOVERY_TEST.path not in brief and "test_negative_minimum" not in brief
+    # Protected tests untouched; the passing candidate covers all three modules.
+    assert "5000" in (worktree / "tests/test_qualify_min_total.py").read_text()
+    _, changed = await workspace.compute_candidate_hash(
+        worktree, tuple(w.path for w in QUALIFY_STEP.writes)
+    )
+    assert len(changed) == 3
+
+
+class ScriptedControl(NullControl):
+    def __init__(self, results: list[GateResult]) -> None:
+        super().__init__()
+        self.results = results
+
+    async def verify(self, summary: str) -> GateResult:
+        self.verifies += 1
+        return self.results.pop(0)
+
+
+async def test_third_failure_pause_stops_inference(tmp_path: Path) -> None:
+    cfg, workspace, worktree, _ = await make_worktree(tmp_path)
+    paused = GateResult(
+        outcome="failed",
+        stage="focused",
+        summary="still failing",
+        pause_reason=PauseReason.MAX_ATTEMPTS_REACHED,
+    )
+    control = ScriptedControl([paused])
+    client = ScriptedClient(cfg, [call("verify", summary="x"), prose("never requested")])
+    outcome = await Agent(cfg, client=client, workspace=workspace).run_step(
+        "run", "goal", (), control, QUALIFY_STEP, worktree, "", EMPTY_REPORT, 600
+    )
+    assert outcome.pause_reason == PauseReason.MAX_ATTEMPTS_REACHED
+    assert len(client.requests) == 1
+
+
+async def test_endpoint_failure_and_budget_pause_without_charging(tmp_path: Path) -> None:
+    cfg, workspace, worktree, _ = await make_worktree(tmp_path)
+    control = NullControl()
+    client = ScriptedClient(cfg, [InferenceError("connection refused")])
+    outcome = await Agent(cfg, client=client, workspace=workspace).run_step(
+        "run", "goal", (), control, QUALIFY_STEP, worktree, "", EMPTY_REPORT, 600
+    )
+    assert outcome.pause_reason == PauseReason.INFRA_UNAVAILABLE
+    assert control.verifies == 0
+
+    outcome = await Agent(cfg, client=ScriptedClient(cfg, []), workspace=workspace).run_step(
+        "run", "goal", (), control, QUALIFY_STEP, worktree, "", EMPTY_REPORT, 0
+    )
+    assert outcome.pause_reason == PauseReason.TIME_BUDGET_EXCEEDED
+
+
+async def test_slow_endpoint_hits_active_budget(tmp_path: Path) -> None:
+    cfg, workspace, worktree, _ = await make_worktree(tmp_path)
+
+    class Slow(ScriptedClient):
+        async def complete(
+            self, messages: list[Message], tools: list[dict[str, Any]] | None = None
+        ) -> Completion:
+            await asyncio.sleep(10)
+            raise AssertionError
+
+    outcome = await Agent(cfg, client=Slow(cfg, []), workspace=workspace).run_step(
+        "run", "goal", (), NullControl(), QUALIFY_STEP, worktree, "", EMPTY_REPORT, 0.2
+    )
+    assert outcome.pause_reason == PauseReason.TIME_BUDGET_EXCEEDED
+
+
+def test_brief_omits_stale_references_and_future_steps(tmp_path: Path) -> None:
+    (tmp_path / "src/orders_api").mkdir(parents=True)
+    (tmp_path / "src/orders_api/schemas.py").write_text("x = 1\n")
+    step = QUALIFY_STEP.model_copy(
+        update={"references": ("src/orders_api/schemas.py", "src/orders_api/gone.py")}
+    )
+    brief = build_brief("goal", (), step, tmp_path, "step one added OrderFilter", EMPTY_REPORT)
+    assert "src/orders_api/schemas.py" in brief and "gone.py" not in brief
+    assert "step one added OrderFilter" in brief
+
+
+# ---------------------------------------------------------------- compaction
+
+
+def test_compaction_keeps_tool_pairs_and_pins_recent_work() -> None:
+    convo = Conversation("system", "brief", context_window=12_000, max_output=2_000)
+    for n in range(12):
+        call_id = f"c{n}"
+        name = "verify" if n == 5 else "read"
+        convo.messages.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+        body = ("VERIFY FAILED " if name == "verify" else "") + "x" * 6000
+        convo.messages.append({"role": "tool", "tool_call_id": call_id, "content": body})
+    assert convo.estimate() > convo.limit
+    assert convo.compact() > 0
+    assert convo.estimate() <= convo.limit
+    payload = convo.payload()
+    assert payload[:2] == [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "brief"},
+    ]
+    ids = [c["id"] for m in payload for c in m.get("tool_calls", [])]
+    results = [m["tool_call_id"] for m in payload if m["role"] == "tool"]
+    assert ids == results
+    assert payload[-1]["content"].endswith("x" * 100)  # most recent result intact
+    verify = next(m for m in payload if m.get("tool_call_id") == "c5")
+    assert verify["content"].startswith("VERIFY FAILED") and len(verify["content"]) > 6000
+    assert all("_compacted" not in m for m in payload)
+
+
+# ---------------------------------------------------------------- inference client
+
+
+class FakeStream:
+    def __init__(self, chunks: list[Any]) -> None:
+        self.chunks = chunks
+        self.closed = False
+
+    def __aiter__(self) -> FakeStream:
+        return self
+
+    async def __anext__(self) -> Any:
+        if not self.chunks:
+            raise StopAsyncIteration
+        return self.chunks.pop(0)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def chunk(
+    content: str | None = None,
+    tool: dict[str, Any] | None = None,
+    finish: str | None = None,
+    usage: tuple[int, int] | None = None,
+) -> Any:
+    tool_calls = None
+    if tool is not None:
+        tool_calls = [
+            SimpleNamespace(
+                index=tool["index"],
+                id=tool.get("id"),
+                function=SimpleNamespace(name=tool.get("name"), arguments=tool.get("args")),
+            )
+        ]
+    choices = (
+        []
+        if usage
+        else [
+            SimpleNamespace(
+                finish_reason=finish, delta=SimpleNamespace(content=content, tool_calls=tool_calls)
+            )
+        ]
+    )
+    return SimpleNamespace(
+        choices=choices,
+        usage=SimpleNamespace(prompt_tokens=usage[0], completion_tokens=usage[1])
+        if usage
+        else None,
+    )
+
+
+class FakeOpenAI:
+    def __init__(self, outcomes: list[Any]) -> None:
+        self.outcomes = outcomes
+        self.kwargs: list[dict[str, Any]] = []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+    async def create(self, **kwargs: Any) -> Any:
+        self.kwargs.append(kwargs)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def _request() -> httpx2.Request:
+    return httpx2.Request("POST", "http://127.0.0.1:9/v1/chat/completions")
+
+
+async def test_stream_assembles_tool_calls_and_usage(tmp_path: Path) -> None:
+    cfg = make_config(tmp_path)
+    cfg = cfg.model_copy(
+        update={
+            "inference": cfg.inference.model_copy(
+                update={"temperature": 0.6, "extra_body": {"top_k": 20}}
+            )
+        }
+    )
+    stream = FakeStream(
+        [
+            chunk(content="Looking"),
+            chunk(tool={"index": 0, "id": "a", "name": "read", "args": '{"path": '}),
+            chunk(tool={"index": 0, "args": '"x.py"}'}),
+            chunk(tool={"index": 1, "id": "b", "name": "search", "args": '{"query": "q"}'}),
+            chunk(finish="tool_calls"),
+            chunk(usage=(321, 45)),
+        ]
+    )
+    fake = FakeOpenAI([openai.APIConnectionError(request=_request()), stream])
+    client = InferenceClient(cfg.inference, client=cast(openai.AsyncOpenAI, fake))
+    result = await client.complete([{"role": "user", "content": "hi"}], TOOL_SPECS)
+    assert result.content == "Looking"
+    assert [(c.id, c.name, c.arguments) for c in result.tool_calls] == [
+        ("a", "read", '{"path": "x.py"}'),
+        ("b", "search", '{"query": "q"}'),
+    ]
+    assert (result.prompt_tokens, result.completion_tokens, result.usage_reported) == (
+        321,
+        45,
+        True,
+    )
+    assert stream.closed
+    sent = fake.kwargs[-1]
+    assert sent["model"] == "fake-model" and sent["temperature"] == 0.6 and "top_p" not in sent
+    assert sent["extra_body"] == {"top_k": 20} and sent["stream_options"] == {"include_usage": True}
+    assert len(fake.kwargs) == 2  # one transient connection retry
+    message = result.assistant_message()
+    assert message["tool_calls"][0]["function"]["arguments"] == '{"path": "x.py"}'
+    assert "reasoning_content" not in message
+
+
+async def test_endpoint_errors_are_classified_not_retried(tmp_path: Path) -> None:
+    cfg = make_config(tmp_path)
+    timeout = FakeOpenAI([openai.APITimeoutError(request=_request())])
+    with pytest.raises(InferenceError, match="timed out"):
+        await InferenceClient(cfg.inference, client=cast(openai.AsyncOpenAI, timeout)).complete([])
+    assert not timeout.outcomes
+    response = httpx2.Response(
+        400, request=_request(), json={"error": {"message": "context too long"}}
+    )
+    bad = FakeOpenAI([openai.BadRequestError("context too long", response=response, body=None)])
+    with pytest.raises(InferenceError) as info:
+        await InferenceClient(cfg.inference, client=cast(openai.AsyncOpenAI, bad)).complete([])
+    assert info.value.status_code == 400
+    down = FakeOpenAI([openai.APIConnectionError(request=_request()) for _ in range(3)])
+    with pytest.raises(InferenceError, match="unreachable"):
+        await InferenceClient(cfg.inference, client=cast(openai.AsyncOpenAI, down)).complete([])
+
+
+def test_api_key_is_not_part_of_request_options(tmp_path: Path) -> None:
+    cfg = make_config(tmp_path)
+    options = InferenceClient(
+        cfg.inference, client=cast(openai.AsyncOpenAI, FakeOpenAI([]))
+    ).request_options()
+    assert "api_key" not in json.dumps(options) and options["max_tokens"] == 4096
