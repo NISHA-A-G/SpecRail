@@ -14,6 +14,7 @@ from specrail.mcp_server import PlanArg, StepsArg
 from specrail.schemas import (
     CaseResult,
     GateResult,
+    PauseReason,
     PhaseResult,
     Plan,
     RunState,
@@ -123,11 +124,14 @@ def test_status_result_serializes_for_structured_output() -> None:
         failed_attempts=1,
         active_elapsed_s=1.5,
         current_commit="a" * 40,
-        pause_reason=None,
+        pause_reason=PauseReason.STEP_ENTRY_ERROR,
+        pause_summary="Edit target is missing",
         available_actions=("get_status",),
     )
     assert json.loads(status.model_dump_json())["state"] == "paused"
     assert RunStatusResult.model_validate_json(status.model_dump_json()) == status
+    legacy = status.model_dump_json(exclude={"pause_summary"})
+    assert RunStatusResult.model_validate_json(legacy).pause_summary is None
 
 
 @pytest.mark.parametrize(

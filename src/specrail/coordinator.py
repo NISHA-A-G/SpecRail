@@ -67,7 +67,9 @@ ACTIONS: dict[RunState, tuple[str, ...]] = {
 }
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 _SECRETS = (
-    re.compile(r"(?i)\b(api[_-]?key|token|secret|password|authorization)(\s*[=:]\s*)\S+"),
+    re.compile(
+        r"(?i)\b(api[_-]?key|token|secret|password|authorization)(\s*[=:]\s*)(?:(?:bearer|basic)[ \t]+)?\S+"
+    ),
     re.compile(r"\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"),
 )
 _MISSING_SYMBOL = re.compile(r"\b(ImportError|AttributeError|ModuleNotFoundError)\b")
@@ -301,6 +303,7 @@ class Coordinator:
             active_elapsed_s=round(elapsed, 3),
             current_commit=run.current_commit,
             pause_reason=run.pause_reason,
+            pause_summary=self._clean(run.pause_summary) if run.pause_summary else None,
             available_actions=ACTIONS[run.state],
         )
 
@@ -515,7 +518,7 @@ class Coordinator:
         if row.status == "pending" or row.pre_edit is None or row.protected_hashes is None:
             problems = await self._entry_problems(run, step)
             if problems:
-                self._pause(run.run_id, PauseReason.PRE_EDIT_TEST_ERROR, "\n".join(problems))
+                self._pause(run.run_id, PauseReason.STEP_ENTRY_ERROR, "\n".join(problems))
                 return False
             await self.workspace.materialize_new_tests(wt, step)
             protected = await self.workspace.snapshot_protected_hashes(wt)
