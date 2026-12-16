@@ -1,0 +1,11 @@
+[project]
+name = "orders-api"
+version = "0.1.0"
+description = "Disposable SpecRail integration fixture"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = ["-ra", "--strict-markers"]
