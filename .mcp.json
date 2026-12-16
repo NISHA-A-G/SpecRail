@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "specrail": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--frozen", "--directory", "${CLAUDE_PROJECT_DIR:-.}", "specrail-mcp"],
+      "env": {
+        "SPECRAIL_CONFIG": "${SPECRAIL_CONFIG}",
+        "SPECRAIL_LOG_JSON": "1"
+      }
+    }
+  }
+}
