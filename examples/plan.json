@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "goal": "Use inclusive UTC calendar dates in order listings and CSV exports.",
+  "context": [{"statement": "Either bound may be omitted.", "source": "Developer decision"}],
+  "steps": [
+    {
+      "id": "listing",
+      "objective": "Filter orders before pagination while preserving unfiltered listings.",
+      "instructions": "Use inclusive UTC dates. Reject reversed ranges with ValueError.",
+      "references": ["src/orders_api/service.py"],
+      "writes": [
+        {"path": "src/orders_api/schemas.py", "operation": "edit"},
+        {"path": "src/orders_api/service.py", "operation": "edit"},
+        {"path": "src/orders_api/repository.py", "operation": "edit"}
+      ],
+      "existing_tests": ["tests/test_orders.py::test_pagination"],
+      "new_tests": [
+        {
+          "path": "tests/test_date_range.py",
+          "content": "from datetime import date\nimport pytest\nfrom orders_api.schemas import OrderFilter\n\ndef test_reversed_bounds():\n    with pytest.raises(ValueError):\n        OrderFilter(start=date(2026, 1, 2), end=date(2026, 1, 1))\n"
+        }
+      ]
+    },
+    {
+      "id": "csv",
+      "objective": "Export filtered orders across all pages and preserve header order.",
+      "instructions": "Reuse listing semantics for both date bounds.",
+      "references": ["src/orders_api/service.py"],
+      "writes": [{"path": "src/orders_api/service.py", "operation": "edit"}],
+      "existing_tests": ["tests/test_export.py::test_header"],
+      "new_tests": [
+        {
+          "path": "tests/test_csv_dates.py",
+          "content": "from datetime import date\nfrom orders_api.service import export_csv\n\ndef test_future_range(orders):\n    csv = export_csv(orders, start=date(2099, 1, 1))\n    assert len(csv.splitlines()) == 1\n"
+        }
+      ]
+    }
+  ]
+}

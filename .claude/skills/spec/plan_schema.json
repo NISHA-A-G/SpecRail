@@ -1,0 +1,187 @@
+{
+  "$defs": {
+    "Fact": {
+      "additionalProperties": false,
+      "properties": {
+        "statement": {
+          "maxLength": 1000,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Statement",
+          "type": "string"
+        },
+        "source": {
+          "maxLength": 500,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "statement",
+        "source"
+      ],
+      "title": "Fact",
+      "type": "object"
+    },
+    "NewTestModule": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "content": {
+          "minLength": 1,
+          "title": "Content",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "title": "NewTestModule",
+      "type": "object"
+    },
+    "Step": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z0-9][a-z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "objective": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Objective",
+          "type": "string"
+        },
+        "instructions": {
+          "maxLength": 8000,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Instructions",
+          "type": "string"
+        },
+        "references": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "References",
+          "type": "array"
+        },
+        "writes": {
+          "items": {
+            "$ref": "#/$defs/WritePermission"
+          },
+          "minItems": 1,
+          "title": "Writes",
+          "type": "array"
+        },
+        "existing_tests": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Existing Tests",
+          "type": "array"
+        },
+        "new_tests": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/NewTestModule"
+          },
+          "title": "New Tests",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "objective",
+        "instructions",
+        "writes"
+      ],
+      "title": "Step",
+      "type": "object"
+    },
+    "WriteOperation": {
+      "enum": [
+        "edit",
+        "create"
+      ],
+      "title": "WriteOperation",
+      "type": "string"
+    },
+    "WritePermission": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "operation": {
+          "$ref": "#/$defs/WriteOperation"
+        }
+      },
+      "required": [
+        "path",
+        "operation"
+      ],
+      "title": "WritePermission",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "base_commit": {
+      "pattern": "^[0-9a-f]{40}$",
+      "title": "Base Commit",
+      "type": "string"
+    },
+    "goal": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Goal",
+      "type": "string"
+    },
+    "context": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Fact"
+      },
+      "title": "Context",
+      "type": "array"
+    },
+    "steps": {
+      "items": {
+        "$ref": "#/$defs/Step"
+      },
+      "minItems": 1,
+      "title": "Steps",
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "base_commit",
+    "goal",
+    "steps"
+  ],
+  "title": "Plan",
+  "type": "object"
+}

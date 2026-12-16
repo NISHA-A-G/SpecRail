@@ -1,0 +1,33 @@
+project_name = "orders_api"
+repo_path = "/home/dev/work/orders_api"
+allowed_source_roots = ["src/orders_api"]
+protected_test_roots = ["tests"]
+protected_extra_paths = ["pyproject.toml", "pytest.ini", "conftest.py"]
+
+[docker]
+image = "specrail-orders-api-test:latest"
+workdir = "/workspace"
+python_import_paths = ["src"]           # Verified during setup so mounted source is imported, not a wheel
+verify_import_module = "orders_api"     # Must resolve inside /workspace/src
+container_user = "65534:65534"          # Non-root UID:GID
+cpus = 2.0
+memory = "2g"
+pids_limit = 256
+tmpfs_size = "256m"
+test_timeout_s = 120                    # Start at 120s; raise if measured baseline requires more
+
+[inference]
+base_url = "http://127.0.0.1:8080/v1"   # Supplied by user for their running OpenAI-compatible endpoint
+api_key = "EMPTY"                       # Optional; override via SPECRAIL_INFERENCE__API_KEY if needed
+model_id = "your-configured-model"
+context_window = 32768                  # Usable context capacity configured for the endpoint
+max_output_tokens = 4096
+request_timeout_s = 300                 # 5-minute inference timeout
+temperature = 1.0                       # Optional; omitted from request if unset
+top_p = 1.0                             # Optional; omitted from request if unset
+extra_body = {}                         # Optional endpoint/model-specific fields passed verbatim
+
+[budgets]
+max_failed_attempts = 3
+step_active_budget_s = 900              # 15-minute active-time budget per step revision
+max_tool_turns_without_edit = 25        # Guard against unproductive exploration loops
