@@ -1,4 +1,4 @@
-# Development.md — SpecRail Local Coding Agent Harness
+# SpecRail engineering blueprint
 
 **Companion to:** `Local_Coding_Agent.md` (Product & Engineering Specification)
 
@@ -6,7 +6,15 @@
 
 **Verified Tech Stack Date:** December 16, 2026
 
-This document translates every requirement in `Local_Coding_Agent.md` into an unambiguous implementation blueprint for a **two-developer build**. Together, `Local_Coding_Agent.md` (what the system must do) and `Development.md` (exact libraries, schemas, protocols, file layout, SQL DDL, CLI flags, and module contracts) provide everything two developers or AI coding agents need to build, test, and ship the complete system in parallel without merge conflicts.
+This document records the original two-developer build plan. Some examples and proposed commands differ from the shipped version. See the [README](../README.md) for installation and the [CLI](../src/specrail/cli.py) for available commands.
+
+## Current interface notes
+
+- [Schemas](../src/specrail/schemas.py) define the plan and MCP payloads. Parse plans with `Plan.model_validate_json`, then apply `ProjectConfig.check_plan_paths`. Repository checks at submission and step entry complement resolved-path checks on each workspace operation.
+- [Protocols](../src/specrail/protocols.py) supersede the sketch in §2.2. The runner receives the goal, shared facts, active step and accepted summary. Future steps stay out of the conversation. The coordinator supplies a step control for usage reporting and verification.
+- The coordinator identifies candidates by assignment and changed source content. A no-op costs no attempt. Renaming a step or revising later work leaves the active attempt count intact. The agent stops inference when verification passes or requests a pause.
+- Every mandatory case must pass, including every case from each new module. The coordinator authorizes a commit only for a verified candidate and records its expected tree and parent before committing. Recovery compares the HEAD commit, tree and parent returned by `inspect_head_tree_and_parent`.
+- Keep shared contract changes in a focused PR and regenerate the planner schema after plan changes. [Shared test fixtures](../tests/conftest.py) provide sample plans and configuration. Each test owns its temporary Git setup.
 
 ## 1. Architecture & "Don't Reinvent the Wheel" Tech Stack
 

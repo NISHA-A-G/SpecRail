@@ -10,6 +10,8 @@ htmlcov/
 build/
 dist/
 .env*
+.claude/settings.local.json
+.DS_Store
 *.bundle
 *.sqlite*
 *.db

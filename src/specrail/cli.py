@@ -1,4 +1,4 @@
-"""Developer commands. Dev B owns extensions to this CLI."""
+"""Project configuration, environment checks, model qualification and schema export."""
 
 import asyncio
 import json

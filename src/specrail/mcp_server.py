@@ -163,7 +163,7 @@ def build_server(coordinator: Coordinator) -> MCPServer[Coordinator]:
 def load_execution_plane(
     config: ProjectConfig,
 ) -> tuple[WorkspaceProtocol, VerifierProtocol, StepRunnerProtocol]:
-    """Composition root for Dev B's implementations: Workspace, Verifier and Agent."""
+    """Build the workspace, verifier and agent for the configured repository."""
     parts: list[Any] = []
     for module, name in (("workspace", "Workspace"), ("verifier", "Verifier"), ("agent", "Agent")):
         try:

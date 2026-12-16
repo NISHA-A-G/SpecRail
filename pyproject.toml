@@ -6,6 +6,7 @@ build-backend = "uv_build"
 name = "specrail"
 version = "0.1.0"
 description = "Typed-plan local coding harness for Python repositories"
+readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "filelock>=4.6.1,<5",
