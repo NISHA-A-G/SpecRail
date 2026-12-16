@@ -24,6 +24,15 @@ from anyio.abc import TaskGroup
 from pydantic import ValidationError
 
 from specrail.config import ProjectConfig
+from specrail.events import (
+    EventKind,
+    EventSink,
+    JsonlEventSink,
+    bind_event_sink,
+    bind_step_id,
+    redact,
+    summarize_report,
+)
 from specrail.protocols import StepRunnerProtocol, VerifierProtocol, WorkspaceProtocol
 from specrail.schemas import (
     GateResult,
@@ -65,13 +74,6 @@ ACTIONS: dict[RunState, tuple[str, ...]] = {
     RunState.STOPPED: ("get_status", "inspect_run"),
     RunState.SUCCEEDED: ("get_status", "inspect_run"),
 }
-_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
-_SECRETS = (
-    re.compile(
-        r"(?i)\b(api[_-]?key|token|secret|password|authorization)(\s*[=:]\s*)(?:(?:bearer|basic)[ \t]+)?\S+"
-    ),
-    re.compile(r"\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"),
-)
 _MISSING_SYMBOL = re.compile(r"\b(ImportError|AttributeError|ModuleNotFoundError)\b")
 _MISSING_MODULE = re.compile(r"No module named '([\w.]+)'")
 
@@ -108,15 +110,6 @@ class GitRepoInspector:
 def _passthrough_env() -> dict[str, str]:
     keep = ("PATH", "HOME", "SYSTEMROOT", "USERPROFILE", "TMPDIR", "TEMP", "TMP")
     return {k: v for k, v in os.environ.items() if k in keep}
-
-
-def redact(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
-    text = _ANSI.sub("", text)
-    for secret in extra_secrets:
-        if secret and secret != "EMPTY":
-            text = text.replace(secret, "[redacted]")
-    text = _SECRETS[0].sub(r"\1\2[redacted]", text)
-    return _SECRETS[1].sub("[redacted]", text)
 
 
 def plan_from_payload(payload: object) -> Plan:
@@ -165,6 +158,7 @@ class Coordinator:
         self.clock = clock
         self.lock = RepoLock(self.state_dir, config.repo_path)
         self._workers: dict[str, _Worker] = {}
+        self._sinks: dict[str, JsonlEventSink] = {}
         self._tg: TaskGroup | None = None
         self._secrets = (config.inference.api_key.get_secret_value(),)
 
@@ -272,6 +266,14 @@ class Coordinator:
             self._release_if_idle()
             raise
         log.info("run_created", run_id=run_id, branch=run.branch_name, steps=len(plan.steps))
+        self._event_sink(run_id).emit(
+            EventKind.RUN_STARTED,
+            branch=run.branch_name,
+            goal=plan.goal,
+            base_commit=plan.base_commit,
+            total_steps=len(plan.steps),
+            steps=[s.id for s in plan.steps],
+        )
         self._spawn(run_id)
         return self._start_result(run)
 
@@ -359,6 +361,12 @@ class Coordinator:
         if run.state not in TERMINAL:
             self.storage.set_state(run.run_id, RunState.STOPPED, stop_reason=request.reason)
             log.info("run_stopped", run_id=run.run_id, reason=request.reason)
+            self._event_sink(run.run_id).emit(
+                EventKind.RUN_STOPPED,
+                reason=request.reason,
+                commit=run.current_commit,
+            )
+            self._sinks.pop(run.run_id, None)
         self._release_if_idle()
         return self.get_status(run.run_id)
 
@@ -398,6 +406,15 @@ class Coordinator:
         except StorageError as exc:
             raise CoordinatorError(str(exc)) from exc
         log.info("plan_revised", run_id=run.run_id, revision=revision, reset=changed)
+        self._event_sink(run.run_id).emit(
+            EventKind.PHASE_CHANGED,
+            step_id=new_active.id,
+            phase="plan_revised",
+            revision=revision,
+            active_assignment_changed=changed,
+            reason=request.reason,
+            remaining_steps=[s.id for s in revised.steps[index:]],
+        )
         run = self.storage.require_run(run.run_id)
         return UpdatePlanResult(
             run_id=run.run_id,
@@ -434,6 +451,13 @@ class Coordinator:
             if run.pause_reason == PauseReason.RECONCILIATION_MISMATCH:
                 raise CoordinatorError(run.pause_summary or "Reconciliation mismatch")
         self.storage.set_state(run.run_id, RunState.PREPARING)
+        self._event_sink(run.run_id).emit(
+            EventKind.PHASE_CHANGED,
+            step_id=plan.steps[index].id if index < len(plan.steps) else None,
+            phase="resuming",
+            revision=run.current_revision,
+            extend_budget_s=request.extend_budget_s,
+        )
         self._spawn(run.run_id)
         return self.get_status(run.run_id)
 
@@ -450,8 +474,9 @@ class Coordinator:
 
     async def _drive(self, run_id: str, worker: _Worker) -> None:
         bound = structlog.contextvars.bind_contextvars(run_id=run_id)
+        sink = self._event_sink(run_id)
         try:
-            with worker.scope:
+            with worker.scope, bind_event_sink(sink):
                 try:
                     await self._execute(run_id, worker)
                 except Exception as exc:
@@ -493,12 +518,25 @@ class Coordinator:
             if run.state == RunState.PAUSED:
                 return False
         if not run.worktree_ready:
+            self._event_sink(run.run_id).emit(
+                EventKind.PHASE_CHANGED,
+                phase="creating_worktree",
+                base_commit=run.base_commit,
+                branch=run.branch_name,
+            )
             await self.workspace.create_worktree(
                 run.repo_path, run.base_commit, run.branch_name, run.worktree_path
             )
             self.storage.update_run(run.run_id, worktree_ready=1)
+            self._event_sink(run.run_id).emit(EventKind.PHASE_CHANGED, phase="worktree_ready")
         if run.baseline is None:
+            self._event_sink(run.run_id).emit(EventKind.PHASE_CHANGED, phase="baseline")
+            started = self.clock()
             report = await self.verifier.run_baseline(run.worktree_path)
+            self._event_sink(run.run_id).emit(
+                EventKind.TEST_SUMMARY,
+                **summarize_report("baseline", report, duration_s=self.clock() - started),
+            )
             if report.exitstatus or report.collect_errors or not report.collected:
                 self._pause(
                     run.run_id, PauseReason.BASELINE_FAILED, _report_summary("Baseline", report)
@@ -514,78 +552,110 @@ class Coordinator:
         row = self.storage.step_at(run.run_id, index)
         wt = run.worktree_path
         structlog.contextvars.bind_contextvars(step_id=step.id)
-
-        if row.status == "pending" or row.pre_edit is None or row.protected_hashes is None:
-            problems = await self._entry_problems(run, step)
-            if problems:
-                self._pause(run.run_id, PauseReason.STEP_ENTRY_ERROR, "\n".join(problems))
-                return False
-            await self.workspace.materialize_new_tests(wt, step)
-            protected = await self.workspace.snapshot_protected_hashes(wt)
-            pre_edit = await self.verifier.run_pre_edit(wt, step)
-            self.storage.update_step(
-                run.run_id,
-                index,
-                pre_edit_evidence_json=pre_edit.model_dump_json(),
-                protected_hashes_json=json.dumps(protected, sort_keys=True),
-            )
-            problem = _pre_edit_problem(step, pre_edit)
-            if problem:
-                self._pause(run.run_id, PauseReason.PRE_EDIT_TEST_ERROR, problem)
-                return False
-            self.storage.update_step(run.run_id, index, status="active")
-            row = self.storage.step_at(run.run_id, index)
-        assert row.pre_edit is not None and row.protected_hashes is not None
-
-        control = StepControl(self, run, step, index, row.protected_hashes)
-        allowed = tuple(w.path for w in step.writes)
-        digest, _ = await self.workspace.compute_candidate_hash(wt, allowed)
-        cached = self.storage.find_attempt(run.run_id, step.assignment_hash(), digest)
-        if cached is not None and cached.result.outcome == "passed":
-            return await self._commit(run, step, index, cached)
-
-        remaining = self._remaining(row.active_elapsed_s, row.budget_extension_s)
-        outcome: StepExecutionOutcome | None = None
-        worker.step_started = self.clock()
-        try:
-            with anyio.move_on_after(remaining) as budget:
-                outcome = await self.runner.run_step(
-                    run_id=run.run_id,
-                    goal=plan.goal,
-                    context=plan.context,
-                    control=control,
-                    step=step,
-                    worktree=wt,
-                    accepted_summary=self._accepted_summary(run.run_id, plan),
-                    pre_edit_report=row.pre_edit,
-                    remaining_budget_s=remaining,
+        sink = self._event_sink(run.run_id)
+        with bind_step_id(step.id):
+            if row.status == "pending" or row.pre_edit is None or row.protected_hashes is None:
+                problems = await self._entry_problems(run, step)
+                if problems:
+                    self._pause(run.run_id, PauseReason.STEP_ENTRY_ERROR, "\n".join(problems))
+                    return False
+                sink.emit(
+                    EventKind.PHASE_CHANGED,
+                    step_id=step.id,
+                    phase="pre_edit",
+                    step_index=index,
+                    total_steps=len(plan.steps),
+                    existing_tests=list(step.existing_tests),
+                    new_tests=[t.path for t in step.new_tests],
                 )
-        finally:
-            control.closed = True
-            self.storage.add_elapsed(run.run_id, index, self.clock() - worker.step_started)
-            worker.step_started = None
+                await self.workspace.materialize_new_tests(wt, step)
+                protected = await self.workspace.snapshot_protected_hashes(wt)
+                started = self.clock()
+                pre_edit = await self.verifier.run_pre_edit(wt, step)
+                sink.emit(
+                    EventKind.TEST_SUMMARY,
+                    step_id=step.id,
+                    **summarize_report(
+                        "pre_edit",
+                        pre_edit,
+                        mandatory=frozenset(step.existing_tests),
+                        duration_s=self.clock() - started,
+                    ),
+                )
+                self.storage.update_step(
+                    run.run_id,
+                    index,
+                    pre_edit_evidence_json=pre_edit.model_dump_json(),
+                    protected_hashes_json=json.dumps(protected, sort_keys=True),
+                )
+                problem = _pre_edit_problem(step, pre_edit)
+                if problem:
+                    self._pause(run.run_id, PauseReason.PRE_EDIT_TEST_ERROR, problem)
+                    return False
+                self.storage.update_step(run.run_id, index, status="active")
+                row = self.storage.step_at(run.run_id, index)
+            assert row.pre_edit is not None and row.protected_hashes is not None
 
-        if control.passing is not None:
-            return await self._commit(run, step, index, control.passing)
-        if control.pause is not None and control.pause.pause_reason is not None:
-            self._pause(run.run_id, control.pause.pause_reason, control.pause.summary)
-        elif budget.cancelled_caught:
-            self._pause(
-                run.run_id,
-                PauseReason.TIME_BUDGET_EXCEEDED,
-                f"Step {step.id!r} used its active-time budget. The candidate is preserved; "
-                "extend the budget with resume_plan or narrow the step with update_plan.",
+            control = StepControl(self, run, step, index, row.protected_hashes, event_sink=sink)
+            allowed = tuple(w.path for w in step.writes)
+            digest, _ = await self.workspace.compute_candidate_hash(wt, allowed)
+            cached = self.storage.find_attempt(run.run_id, step.assignment_hash(), digest)
+            if cached is not None and cached.result.outcome == "passed":
+                return await self._commit(run, step, index, cached)
+
+            remaining = self._remaining(row.active_elapsed_s, row.budget_extension_s)
+            sink.emit(
+                EventKind.PHASE_CHANGED,
+                step_id=step.id,
+                phase="implementing",
+                step_index=index,
+                total_steps=len(plan.steps),
+                objective=step.objective,
+                failed_attempts=row.failed_attempts,
+                max_attempts=self._max_failed,
+                remaining_s=round(remaining, 1),
             )
-        elif outcome is not None and outcome.pause_reason is not None:
-            self._pause(run.run_id, outcome.pause_reason, _outcome_summary(outcome))
-        else:
-            summary = outcome.summary if outcome else "no outcome"
-            self._pause(
-                run.run_id,
-                PauseReason.AGENT_BLOCKED,
-                f"The local agent stopped without a passing verification: {summary}",
-            )
-        return False
+            outcome: StepExecutionOutcome | None = None
+            worker.step_started = self.clock()
+            try:
+                with anyio.move_on_after(remaining) as budget:
+                    outcome = await self.runner.run_step(
+                        run_id=run.run_id,
+                        goal=plan.goal,
+                        context=plan.context,
+                        control=control,
+                        step=step,
+                        worktree=wt,
+                        accepted_summary=self._accepted_summary(run.run_id, plan),
+                        pre_edit_report=row.pre_edit,
+                        remaining_budget_s=remaining,
+                    )
+            finally:
+                control.closed = True
+                self.storage.add_elapsed(run.run_id, index, self.clock() - worker.step_started)
+                worker.step_started = None
+
+            if control.passing is not None:
+                return await self._commit(run, step, index, control.passing)
+            if control.pause is not None and control.pause.pause_reason is not None:
+                self._pause(run.run_id, control.pause.pause_reason, control.pause.summary)
+            elif budget.cancelled_caught:
+                self._pause(
+                    run.run_id,
+                    PauseReason.TIME_BUDGET_EXCEEDED,
+                    f"Step {step.id!r} used its active-time budget. The candidate is preserved; "
+                    "extend the budget with resume_plan or narrow the step with update_plan.",
+                )
+            elif outcome is not None and outcome.pause_reason is not None:
+                self._pause(run.run_id, outcome.pause_reason, _outcome_summary(outcome))
+            else:
+                summary = outcome.summary if outcome else "no outcome"
+                self._pause(
+                    run.run_id,
+                    PauseReason.AGENT_BLOCKED,
+                    f"The local agent stopped without a passing verification: {summary}",
+                )
+            return False
 
     async def _commit(self, run: RunRow, step: Step, index: int, attempt: AttemptRow) -> bool:
         """Commit a persisted passing candidate. Shielded so stop waits for the record."""
@@ -637,6 +707,14 @@ class Coordinator:
                 changed_paths=sorted(paths),
             )
         log.info("step_committed", step_id=step.id, commit=sha)
+        self._event_sink(run.run_id).emit(
+            EventKind.STEP_COMMITTED,
+            step_id=step.id,
+            step_index=index,
+            commit=sha,
+            changed_paths=sorted(paths),
+            accepted_tests=len(attempt.result.mandatory_ids),
+        )
         return True
 
     async def _reconcile(self, run: RunRow) -> None:
@@ -675,6 +753,12 @@ class Coordinator:
     async def _succeed(self, run: RunRow) -> None:
         self.storage.set_state(run.run_id, RunState.SUCCEEDED)
         log.info("run_succeeded", branch=run.branch_name, commit=run.current_commit)
+        self._event_sink(run.run_id).emit(
+            EventKind.RUN_SUCCEEDED,
+            branch=run.branch_name,
+            commit=run.current_commit,
+        )
+        self._sinks.pop(run.run_id, None)
         try:
             await self.workspace.remove_worktree(run.repo_path, run.worktree_path)
         except Exception:
@@ -730,10 +814,14 @@ class Coordinator:
         return self.config.budgets.step_active_budget_s + extension - elapsed
 
     def _pause(self, run_id: str, reason: PauseReason, summary: str) -> None:
-        self.storage.set_state(
-            run_id, RunState.PAUSED, pause_reason=reason, pause_summary=self._clean(summary)
-        )
+        cleaned = self._clean(summary)
+        self.storage.set_state(run_id, RunState.PAUSED, pause_reason=reason, pause_summary=cleaned)
         log.info("run_paused", run_id=run_id, reason=reason.value)
+        self._event_sink(run_id).emit(
+            EventKind.RUN_PAUSED,
+            reason=reason.value,
+            summary=cleaned,
+        )
 
     def _paused_run(self, run_id: str, expected_revision: int) -> RunRow:
         run = self.storage.require_run(run_id)
@@ -759,6 +847,17 @@ class Coordinator:
 
     def _run_dir(self, run_id: str) -> Path:
         return private_dir(self.state_dir / "runs" / run_id)
+
+    def _event_sink(self, run_id: str) -> JsonlEventSink:
+        sink = self._sinks.get(run_id)
+        if sink is None:
+            sink = JsonlEventSink(
+                self._run_dir(run_id) / "events.jsonl",
+                run_id=run_id,
+                secrets=self._secrets,
+            )
+            self._sinks[run_id] = sink
+        return sink
 
     def _start_result(self, run: RunRow) -> StartPlanResult:
         return StartPlanResult(
@@ -806,6 +905,8 @@ class StepControl:
         step: Step,
         index: int,
         protected_hashes: dict[str, str],
+        *,
+        event_sink: EventSink | None = None,
     ) -> None:
         self._c = coordinator
         self._run = run
@@ -813,6 +914,7 @@ class StepControl:
         self._index = index
         self._protected = protected_hashes
         self._assignment = step.assignment_hash()
+        self.event_sink: EventSink = event_sink or coordinator._event_sink(run.run_id)
         self.passing: AttemptRow | None = None
         self.pause: GateResult | None = None
         self.closed = False
@@ -833,7 +935,7 @@ class StepControl:
         allowed = tuple(w.path for w in step.writes)
         digest, paths = await c.workspace.compute_candidate_hash(run.worktree_path, allowed)
         if not paths:
-            return GateResult(
+            result = GateResult(
                 outcome="no_change",
                 stage="scope",
                 summary=(
@@ -841,10 +943,29 @@ class StepControl:
                     f"verified and no attempt was used. Objective: {step.objective}"
                 ),
             )
+            self.event_sink.emit(
+                EventKind.VERIFY_FINISHED,
+                step_id=step.id,
+                outcome=result.outcome,
+                stage=result.stage,
+                cached=False,
+                changed_paths=[],
+                summary=result.summary,
+            )
+            return result
         cached = c.storage.find_attempt(run.run_id, self._assignment, digest)
         if cached is not None:
             if cached.result.outcome == "passed":
                 self.passing = cached
+            self.event_sink.emit(
+                EventKind.VERIFY_FINISHED,
+                step_id=step.id,
+                outcome=cached.result.outcome,
+                stage=cached.result.stage,
+                cached=True,
+                changed_paths=paths,
+                summary=cached.result.summary,
+            )
             return cached.result.model_copy(
                 update={
                     "summary": "Unchanged candidate; returning the earlier result without "
@@ -894,6 +1015,17 @@ class StepControl:
             failed_count=failed,
         )
         log.info("candidate_verified", outcome=result.outcome, stage=result.stage, failed=failed)
+        self.event_sink.emit(
+            EventKind.VERIFY_FINISHED,
+            step_id=step.id,
+            outcome=result.outcome,
+            stage=result.stage,
+            cached=False,
+            failed_attempts=failed,
+            max_attempts=c.config.budgets.max_failed_attempts,
+            changed_paths=paths,
+            summary=result.summary,
+        )
         if result.outcome == "passed":
             self.passing = attempt
         if result.pause_reason is not None:

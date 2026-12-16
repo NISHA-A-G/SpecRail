@@ -15,6 +15,7 @@ import os
 import shutil
 import tarfile
 import tempfile
+import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from typing import Literal, Protocol
 
 from specrail._harness_reporter import SENTINEL
 from specrail.config import DockerConfig, ProjectConfig
+from specrail.events import EventKind, emit_event, summarize_report
 from specrail.schemas import (
     CollectionError,
     GateResult,
@@ -382,25 +384,65 @@ class Verifier:
         last_checkpoint_commit: str,
     ) -> GateResult:
         # Stage 1: scope, integrity and syntax.
+        emit_event(EventKind.VERIFY_STAGE, stage="scope", status="started")
         rejection, sources = await self._inspect(worktree, step, protected_hashes)
         if rejection is not None:
+            status = "failed" if rejection.outcome == "failed" else rejection.outcome
+            emit_event(
+                EventKind.VERIFY_STAGE,
+                stage=rejection.stage,
+                status=status,
+                summary=rejection.summary,
+            )
             return rejection
+        emit_event(EventKind.VERIFY_STAGE, stage="scope", status="passed", changed_paths=sources)
         tested = {rel: sha256_file(worktree / rel) for rel in sources if (worktree / rel).is_file()}
 
         # Stage 2: focused checks.
         focused_ids = focused_selectors(step)
+        emit_event(
+            EventKind.VERIFY_STAGE,
+            stage="focused",
+            status="started",
+            selectors=focused_ids,
+        )
+        t0 = time.monotonic()
         run, snapshot = await self._run_snapshot(worktree, focused_ids)
         try:
             if run.crashed:
-                return await self._control(
+                reason = "timed out" if run.timed_out else f"crashed (exit {run.returncode})"
+                emit_event(EventKind.VERIFY_STAGE, stage="control", status="started", reason=reason)
+                control_result = await self._control(
                     worktree, step, focused_ids, snapshot, last_checkpoint_commit, "focused", run
                 )
+                emit_event(
+                    EventKind.VERIFY_STAGE,
+                    stage="control",
+                    status=control_result.outcome,
+                    summary=control_result.summary,
+                )
+                return control_result
             focused = run.as_report()
             mandatory = frozenset(step.existing_tests).union(
                 *(module_cases(focused, m.path) for m in step.new_tests)
             )
+            emit_event(
+                EventKind.TEST_SUMMARY,
+                **summarize_report(
+                    "focused",
+                    focused,
+                    mandatory=mandatory,
+                    duration_s=time.monotonic() - t0,
+                ),
+            )
             failure = self._focused_failure(focused, step, mandatory)
             if failure:
+                emit_event(
+                    EventKind.VERIFY_STAGE,
+                    stage="focused",
+                    status="failed",
+                    summary=failure.splitlines()[0],
+                )
                 return GateResult(
                     outcome="failed",
                     stage="focused",
@@ -408,20 +450,51 @@ class Verifier:
                     focused=focused,
                     mandatory_ids=mandatory,
                 )
+            emit_event(
+                EventKind.VERIFY_STAGE,
+                stage="focused",
+                status="passed",
+                passed=len(mandatory),
+            )
 
             # Stage 3: full regression suite on the identical snapshot.
+            emit_event(EventKind.VERIFY_STAGE, stage="regression", status="started")
+            t1 = time.monotonic()
             run = await self.runner.run(snapshot, [])
             if run.crashed:
-                return await self._control(
+                reason = "timed out" if run.timed_out else f"crashed (exit {run.returncode})"
+                emit_event(EventKind.VERIFY_STAGE, stage="control", status="started", reason=reason)
+                control_result = await self._control(
                     worktree, step, [], snapshot, last_checkpoint_commit, "regression", run
                 )
+                emit_event(
+                    EventKind.VERIFY_STAGE,
+                    stage="control",
+                    status=control_result.outcome,
+                    summary=control_result.summary,
+                )
+                return control_result
             regression = run.as_report()
+            emit_event(
+                EventKind.TEST_SUMMARY,
+                **summarize_report(
+                    "regression",
+                    regression,
+                    duration_s=time.monotonic() - t1,
+                ),
+            )
         finally:
             shutil.rmtree(snapshot, ignore_errors=True)
         failure = self._regression_failure(
             regression, mandatory, baseline_passed, accepted_mandatory
         )
         if failure:
+            emit_event(
+                EventKind.VERIFY_STAGE,
+                stage="regression",
+                status="failed",
+                summary=failure.splitlines()[0],
+            )
             return GateResult(
                 outcome="failed",
                 stage="regression",
@@ -430,9 +503,21 @@ class Verifier:
                 regression=regression,
                 mandatory_ids=mandatory,
             )
+        emit_event(
+            EventKind.VERIFY_STAGE,
+            stage="regression",
+            status="passed",
+            passed=len(regression.passed_ids),
+        )
 
         # Stage 4 precondition: nothing changed while the tests ran.
         if await self.workspace.snapshot_protected_hashes(worktree) != protected_hashes:
+            emit_event(
+                EventKind.VERIFY_STAGE,
+                stage="scope",
+                status="failed",
+                summary="Protected files changed during verification",
+            )
             return GateResult(
                 outcome="failed",
                 stage="scope",
@@ -440,11 +525,24 @@ class Verifier:
             )
         now = {rel: sha256_file(worktree / rel) for rel in sources if (worktree / rel).is_file()}
         if now != tested:
+            emit_event(
+                EventKind.VERIFY_STAGE,
+                stage="scope",
+                status="failed",
+                summary="Source changed during verification; verify again",
+            )
             return GateResult(
                 outcome="failed",
                 stage="scope",
                 summary="Source changed during verification; verify again",
             )
+        emit_event(
+            EventKind.VERIFY_STAGE,
+            stage="complete",
+            status="passed",
+            mandatory=len(mandatory),
+            total_passed=len(regression.passed_ids),
+        )
         return GateResult(
             outcome="passed",
             stage="complete",

@@ -5,16 +5,33 @@ import json
 import os
 import platform
 import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
 
 from specrail.config import ProjectConfig, load_config
+from specrail.events import (
+    CallbackEventSink,
+    EventKind,
+    EventSink,
+    NullEventSink,
+    bind_event_sink,
+    bind_step_id,
+    summarize_report,
+)
 from specrail.schemas import NewTestModule, Plan, Step, WriteOperation, WritePermission
+from specrail.storage import default_state_dir
+from specrail.watch import EventRenderer, detect_git_root, list_runs, supports_color, watch_run
 
 app = typer.Typer(no_args_is_help=True)
 
@@ -359,13 +376,19 @@ async def _protection_probe(cfg: ProjectConfig, worktree: Path, step: Step) -> d
 
 
 async def _qualify(
-    cfg: ProjectConfig, fixture: Path, budget_s: float, notes: str
+    cfg: ProjectConfig,
+    fixture: Path,
+    budget_s: float,
+    notes: str,
+    *,
+    event_sink: EventSink | None = None,
 ) -> dict[str, Any]:
     from specrail.agent import Agent, LocalStepControl
     from specrail.inference import InferenceClient
     from specrail.verifier import DockerRunner, Verifier, snapshot_worktree
     from specrail.workspace import Workspace
 
+    sink: EventSink = event_sink or NullEventSink()
     started = time.monotonic()
     tmp = Path(tempfile.mkdtemp(prefix="specrail-qualify-"))
     repo = tmp / "orders_api"
@@ -385,70 +408,146 @@ async def _qualify(
         "passed": False,
     }
     try:
-        worktree = await workspace.create_worktree(repo, base, "specrail/qualify", tmp / "worktree")
-        snapshot = await snapshot_worktree(workspace, worktree)
-        try:
-            located = await DockerRunner(cfg.docker).check_import(snapshot, "orders_api")
-        finally:
-            shutil.rmtree(snapshot, ignore_errors=True)
-        report["import_location"] = located
-        if not located.startswith(f"{cfg.docker.workdir}/src/"):
-            report["failure"] = "The image imports orders_api from outside the mounted source"
+        with bind_event_sink(sink), bind_step_id(QUALIFY_STEP.id):
+            sink.emit(
+                EventKind.RUN_STARTED,
+                branch="specrail/qualify",
+                goal=QUALIFY_GOAL,
+                base_commit=base,
+                total_steps=1,
+                steps=[QUALIFY_STEP.id],
+            )
+            sink.emit(
+                EventKind.PHASE_CHANGED,
+                phase="creating_worktree",
+                base_commit=base,
+                branch="specrail/qualify",
+            )
+            worktree = await workspace.create_worktree(
+                repo, base, "specrail/qualify", tmp / "worktree"
+            )
+            snapshot = await snapshot_worktree(workspace, worktree)
+            try:
+                located = await DockerRunner(cfg.docker).check_import(snapshot, "orders_api")
+            finally:
+                shutil.rmtree(snapshot, ignore_errors=True)
+            report["import_location"] = located
+            if not located.startswith(f"{cfg.docker.workdir}/src/"):
+                report["failure"] = "The image imports orders_api from outside the mounted source"
+                return report
+
+            sink.emit(EventKind.PHASE_CHANGED, phase="baseline")
+            t_base = time.monotonic()
+            baseline = await verifier.run_baseline(worktree)
+            sink.emit(
+                EventKind.TEST_SUMMARY,
+                **summarize_report("baseline", baseline, duration_s=time.monotonic() - t_base),
+            )
+            report["baseline"] = {
+                "exitstatus": baseline.exitstatus,
+                "passed": len(baseline.passed_ids),
+            }
+            if baseline.exitstatus != 0 or not baseline.collected:
+                report["failure"] = "Fixture baseline does not pass"
+                return report
+
+            step = QUALIFY_STEP
+            sink.emit(
+                EventKind.PHASE_CHANGED,
+                step_id=step.id,
+                phase="pre_edit",
+                step_index=0,
+                total_steps=1,
+                existing_tests=list(step.existing_tests),
+                new_tests=[t.path for t in step.new_tests],
+            )
+            await workspace.materialize_new_tests(worktree, step)
+            t_pre = time.monotonic()
+            pre_edit = await verifier.run_pre_edit(worktree, step)
+            sink.emit(
+                EventKind.TEST_SUMMARY,
+                step_id=step.id,
+                **summarize_report(
+                    "pre_edit",
+                    pre_edit,
+                    mandatory=frozenset(step.existing_tests),
+                    duration_s=time.monotonic() - t_pre,
+                ),
+            )
+
+            async def reveal_recovery_check(control: LocalStepControl) -> None:
+                revised = step.model_copy(update={"new_tests": (*step.new_tests, RECOVERY_TEST)})
+                await workspace.materialize_new_tests(worktree, revised)
+                control.step = revised
+                control.protected_hashes = await workspace.snapshot_protected_hashes(worktree)
+
+            control = LocalStepControl(
+                verifier=verifier,
+                workspace=workspace,
+                worktree=worktree,
+                step=step,
+                protected_hashes=await workspace.snapshot_protected_hashes(worktree),
+                baseline_passed=baseline.passed_ids,
+                checkpoint=base,
+                max_failed_attempts=cfg.budgets.max_failed_attempts,
+                before_first_gate=reveal_recovery_check,
+                event_sink=sink,
+            )
+            sink.emit(
+                EventKind.PHASE_CHANGED,
+                step_id=step.id,
+                phase="implementing",
+                step_index=0,
+                total_steps=1,
+                objective=step.objective,
+                failed_attempts=0,
+                max_attempts=cfg.budgets.max_failed_attempts,
+                remaining_s=round(budget_s, 1),
+            )
+            agent = Agent(cfg, client=client, workspace=workspace)
+            outcome = await agent.run_step(
+                "qualify", QUALIFY_GOAL, (), control, step, worktree, "", pre_edit, budget_s
+            )
+            _, changed = await workspace.compute_candidate_hash(
+                worktree, tuple(w.path for w in step.writes)
+            )
+            gates = [r for _, r in control.attempts]
+            report.update(
+                outcome=outcome.model_dump(mode="json"),
+                usage=control.totals(),
+                attempts=[{"outcome": g.outcome, "stage": g.stage} for g in gates],
+                changed_files=changed,
+                two_file_edit=len(changed) >= 2,
+                recovery_exercised=any(g.outcome == "failed" for g in gates),
+                protections=await _protection_probe(cfg, worktree, control.step),
+                diff=await workspace.get_diff(
+                    worktree, base, paths=tuple(w.path for w in step.writes)
+                ),
+            )
+            report["passed"] = bool(
+                gates
+                and gates[-1].outcome == "passed"
+                and outcome.pause_reason is None
+                and report["two_file_edit"]
+                and all(v == "rejected" for v in report["protections"].values())
+            )
+            if report["passed"]:
+                sink.emit(
+                    EventKind.RUN_SUCCEEDED,
+                    branch="specrail/qualify",
+                    commit=base,
+                )
+            else:
+                reason = (
+                    outcome.pause_reason.value if outcome.pause_reason else "qualification_failed"
+                )
+                sink.emit(
+                    EventKind.RUN_PAUSED,
+                    step_id=step.id,
+                    reason=reason,
+                    summary=outcome.summary,
+                )
             return report
-
-        baseline = await verifier.run_baseline(worktree)
-        report["baseline"] = {"exitstatus": baseline.exitstatus, "passed": len(baseline.passed_ids)}
-        if baseline.exitstatus != 0 or not baseline.collected:
-            report["failure"] = "Fixture baseline does not pass"
-            return report
-
-        step = QUALIFY_STEP
-        await workspace.materialize_new_tests(worktree, step)
-        pre_edit = await verifier.run_pre_edit(worktree, step)
-
-        async def reveal_recovery_check(control: LocalStepControl) -> None:
-            revised = step.model_copy(update={"new_tests": (*step.new_tests, RECOVERY_TEST)})
-            await workspace.materialize_new_tests(worktree, revised)
-            control.step = revised
-            control.protected_hashes = await workspace.snapshot_protected_hashes(worktree)
-
-        control = LocalStepControl(
-            verifier=verifier,
-            workspace=workspace,
-            worktree=worktree,
-            step=step,
-            protected_hashes=await workspace.snapshot_protected_hashes(worktree),
-            baseline_passed=baseline.passed_ids,
-            checkpoint=base,
-            max_failed_attempts=cfg.budgets.max_failed_attempts,
-            before_first_gate=reveal_recovery_check,
-        )
-        agent = Agent(cfg, client=client, workspace=workspace)
-        outcome = await agent.run_step(
-            "qualify", QUALIFY_GOAL, (), control, step, worktree, "", pre_edit, budget_s
-        )
-        _, changed = await workspace.compute_candidate_hash(
-            worktree, tuple(w.path for w in step.writes)
-        )
-        gates = [r for _, r in control.attempts]
-        report.update(
-            outcome=outcome.model_dump(mode="json"),
-            usage=control.totals(),
-            attempts=[{"outcome": g.outcome, "stage": g.stage} for g in gates],
-            changed_files=changed,
-            two_file_edit=len(changed) >= 2,
-            recovery_exercised=any(g.outcome == "failed" for g in gates),
-            protections=await _protection_probe(cfg, worktree, control.step),
-            diff=await workspace.get_diff(worktree, base, paths=tuple(w.path for w in step.writes)),
-        )
-        report["passed"] = bool(
-            gates
-            and gates[-1].outcome == "passed"
-            and outcome.pause_reason is None
-            and report["two_file_edit"]
-            and all(v == "rejected" for v in report["protections"].values())
-        )
-        return report
     finally:
         await client.close()
         report["elapsed_s"] = round(time.monotonic() - started, 1)
@@ -463,12 +562,33 @@ def qualify(
     notes: Annotated[
         str, typer.Option(help="Model file, quantization, runtime build, template, peak memory")
     ] = "",
+    diffs: Annotated[bool, typer.Option("--diffs", help="Show inline diffs on edits")] = False,
+    verbose: Annotated[
+        bool, typer.Option("--verbose", "-v", help="Show failure tracebacks")
+    ] = False,
+    quiet: Annotated[
+        bool, typer.Option("--quiet", "-q", help="Suppress live progress output on stderr")
+    ] = False,
+    no_color: Annotated[bool, typer.Option("--no-color", help="Disable ANSI colors")] = False,
 ) -> None:
     """Qualify the configured endpoint on a disposable copy of the Orders API fixture."""
     cfg = load_config(config)
     if not (fixture / "src/orders_api").is_dir():
         raise typer.BadParameter(f"{fixture} is not the Orders API fixture")
-    report = asyncio.run(_qualify(cfg, fixture.resolve(), budget_s, notes))
+    sink: EventSink | None = None
+    if not quiet:
+        renderer = EventRenderer(
+            sys.stderr,
+            color=not no_color and supports_color(sys.stderr),
+            diffs=diffs,
+            verbose=verbose,
+        )
+        sink = CallbackEventSink(
+            renderer.render,
+            run_id="qualify",
+            secrets=(cfg.inference.api_key.get_secret_value(),),
+        )
+    report = asyncio.run(_qualify(cfg, fixture.resolve(), budget_s, notes, event_sink=sink))
     text = json.dumps(report, indent=2, default=str)
     if output:
         output.write_text(text + "\n", encoding="utf-8")
@@ -489,3 +609,99 @@ def qualify(
     print(json.dumps(summary, indent=2, default=str))
     if not report["passed"]:
         raise typer.Exit(1)
+
+
+# ---------------------------------------------------------------- watch & runs
+
+
+@app.command()
+def watch(
+    run_id: Annotated[
+        str | None, typer.Argument(help="Run ID or prefix (auto-detects active run)")
+    ] = None,
+    config: ConfigOption = None,
+    last: Annotated[
+        bool, typer.Option("--last", help="Watch or replay the most recent run")
+    ] = False,
+    wait: Annotated[
+        bool,
+        typer.Option("--wait/--no-wait", help="Wait for a run to start if none is active"),
+    ] = True,
+    follow: Annotated[
+        bool,
+        typer.Option("--follow/--no-follow", help="Keep watching across pauses until stopped/done"),
+    ] = True,
+    diffs: Annotated[
+        bool, typer.Option("--diffs", help="Show inline unified diffs on file edits")
+    ] = False,
+    verbose: Annotated[
+        bool, typer.Option("--verbose", "-v", help="Show full test failure tracebacks")
+    ] = False,
+    raw: Annotated[bool, typer.Option("--raw", help="Print raw JSONL events")] = False,
+    no_color: Annotated[bool, typer.Option("--no-color", help="Disable ANSI colors")] = False,
+) -> None:
+    """Watch live progress, tool calls, edited files and test results for a SpecRail run."""
+    repo_path = load_config(config).repo_path if config is not None else None
+    preferred = None if repo_path is not None else detect_git_root()
+    renderer = EventRenderer(
+        sys.stdout,
+        color=not no_color and supports_color(sys.stdout),
+        diffs=diffs,
+        verbose=verbose,
+        raw=raw,
+    )
+    code = watch_run(
+        default_state_dir(),
+        renderer,
+        run_id=run_id,
+        repo_path=repo_path,
+        preferred_repo=preferred,
+        last=last,
+        wait=wait,
+        follow=follow,
+    )
+    if code != 0:
+        raise typer.Exit(code)
+
+
+@app.command()
+def runs(
+    config: ConfigOption = None,
+    limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=100)] = 20,
+) -> None:
+    """List recent SpecRail runs from local state."""
+    repo_path = load_config(config).repo_path if config is not None else None
+    try:
+        records = list_runs(default_state_dir(), repo_path=repo_path, limit=limit)
+    except sqlite3.Error as exc:
+        typer.echo(f"Cannot read run history. {exc}", err=True)
+        raise typer.Exit(1) from exc
+    if not records:
+        print("No SpecRail runs recorded yet.")
+        return
+    console = Console(
+        highlight=False, markup=False, color_system="auto" if supports_color(sys.stdout) else None
+    )
+    table = Table(box=None, padding=(0, 1), pad_edge=False, show_edge=False)
+    columns = ["RUN ID", "STATE", "STEP", "REPO"]
+    if console.width >= 58:
+        columns.append("UPDATED")
+    if console.width >= 82:
+        columns.append("BRANCH")
+    for name in columns:
+        table.add_column(name, no_wrap=True, ratio=1 if name in ("REPO", "BRANCH") else None)
+    for rec in records:
+        step = (
+            f"{min(rec.active_step_index + 1, rec.total_steps)}/{rec.total_steps}"
+            if rec.total_steps
+            else "-"
+        )
+        row = [rec.run_id[:8], rec.state, step, rec.repo_path.name]
+        if "UPDATED" in columns:
+            row.append(
+                datetime.fromisoformat(rec.updated_at).astimezone().strftime("%Y-%m-%d %H:%M")
+            )
+        if "BRANCH" in columns:
+            row.append(rec.branch_name)
+        table.add_row(*(Text(value) for value in row))
+    console.print(table)

@@ -138,6 +138,21 @@ Review the generated settings against [config.example.toml](config.example.toml)
 
 SpecRail runs tests as a non-root user in a network-disabled container with a read-only project snapshot. Use trusted repositories and review generated tests as code. Claude can read project content during planning, and the configured inference server receives the active task and relevant source excerpts.
 
+## Watch a run
+
+Open a second terminal in the target repository with the same environment. You can start the watcher before launching `/spec`.
+
+```bash
+spec watch                 # Follow an active run or wait for one
+spec runs                  # List recent runs and their IDs
+spec watch --last          # Replay the most recently updated run
+spec watch 934c --diffs    # Replace 934c with a unique run ID prefix
+```
+
+The watcher prefers the current repository and can fall back to other repositories. Use `--config "$SPECRAIL_CONFIG"` to scope automatic selection to one project. Press **Ctrl+C** to detach while the worker continues. Use `--no-follow` to exit at a pause, `--verbose` for failure details, or `--raw` for JSONL on stdout. Older runs without event logs show only their recorded state. Event logs can contain private source code.
+
+The `spec` and `spec-mcp` commands also work under their original names, `specrail` and `specrail-mcp`.
+
 ## Run controls
 
 Ask Claude Code to use the following MCP tools. One run can reserve a repository at a time, including while paused.

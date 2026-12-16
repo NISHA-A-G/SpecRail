@@ -16,12 +16,15 @@ dependencies = [
     "pathspec>=1.1,<2",
     "pydantic>=2.14,<3",
     "pydantic-settings>=2.16,<3",
+    "rich>=15,<16",
     "structlog>=26.1,<27",
     "tenacity>=9.2,<10",
     "typer>=0.29.3,<0.30",
 ]
 
 [project.scripts]
+spec = "specrail.cli:app"
+spec-mcp = "specrail.mcp_server:main"
 specrail = "specrail.cli:app"
 specrail-mcp = "specrail.mcp_server:main"
 

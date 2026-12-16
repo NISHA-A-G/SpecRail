@@ -15,6 +15,7 @@ import itertools
 import json
 import re
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal
@@ -22,6 +23,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from specrail.config import ProjectConfig
+from specrail.events import EventKind, emit_event
 from specrail.paths import relative_path, under
 from specrail.protocols import StepControlProtocol
 from specrail.schemas import (
@@ -273,6 +275,7 @@ class ToolResult:
     outcome: StepExecutionOutcome | None = None
     edited: bool = False
     error: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
 
     @property
     def terminal(self) -> bool:
@@ -353,29 +356,104 @@ class ToolDispatcher:
         self._permissions = {w.path: w.operation for w in context.step.writes}
         self._rg = shutil.which("rg")
 
-    async def dispatch(self, name: str, arguments: str) -> ToolResult:
+    async def dispatch(
+        self,
+        name: str,
+        arguments: str,
+        *,
+        turn: int | None = None,
+        call_id: str | None = None,
+    ) -> ToolResult:
+        t0 = time.monotonic()
         model = _ARG_MODELS.get(name)
         if model is None:
-            return ToolResult(
+            result = ToolResult(
                 f"ERROR: unknown tool {name!r}. Use one of {sorted(TOOL_NAMES)}.", error=True
             )
+            emit_event(
+                EventKind.TOOL_STARTED,
+                turn=turn,
+                call_id=call_id,
+                tool=name,
+                summary="<unknown tool>",
+            )
+            self._emit_finished(
+                name, result, turn=turn, call_id=call_id, elapsed_s=time.monotonic() - t0
+            )
+            return result
         try:
             raw = json.loads(arguments or "{}")
             if not isinstance(raw, dict):
                 raise ValueError("arguments must be a JSON object")
             args = model.model_validate(raw)
         except (ValueError, ValidationError) as exc:
-            return ToolResult(
+            result = ToolResult(
                 f"ERROR: invalid arguments for {name}: {_short_error(exc)}", error=True
             )
+            emit_event(
+                EventKind.TOOL_STARTED,
+                turn=turn,
+                call_id=call_id,
+                tool=name,
+                summary="<invalid arguments>",
+            )
+            self._emit_finished(
+                name, result, turn=turn, call_id=call_id, elapsed_s=time.monotonic() - t0
+            )
+            return result
+        emit_event(
+            EventKind.TOOL_STARTED,
+            turn=turn,
+            call_id=call_id,
+            tool=name,
+            summary=_summarize_args(name, args),
+        )
         try:
             handler = getattr(self, f"_{name}")
-            result: ToolResult = await handler(args)
-            return result
+            result = await handler(args)
         except (ToolArgumentError, WorkspaceError) as exc:
-            return ToolResult(f"ERROR: {exc}", error=True)
+            result = ToolResult(f"ERROR: {exc}", error=True)
         except (OSError, UnicodeDecodeError) as exc:
-            return ToolResult(f"ERROR: {type(exc).__name__}: {exc}", error=True)
+            result = ToolResult(f"ERROR: {type(exc).__name__}: {exc}", error=True)
+        modified_files: list[str] | None = None
+        if result.edited:
+            _, modified_files = await self.ctx.workspace.compute_candidate_hash(
+                self.ctx.worktree, self.ctx.write_paths
+            )
+        self._emit_finished(
+            name,
+            result,
+            turn=turn,
+            call_id=call_id,
+            elapsed_s=time.monotonic() - t0,
+            modified_files=modified_files,
+        )
+        return result
+
+    def _emit_finished(
+        self,
+        name: str,
+        result: ToolResult,
+        *,
+        turn: int | None,
+        call_id: str | None,
+        elapsed_s: float,
+        modified_files: list[str] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "turn": turn,
+            "call_id": call_id,
+            "tool": name,
+            "duration_ms": int(elapsed_s * 1000),
+            "ok": not result.error,
+            "edited": result.edited,
+            **result.meta,
+        }
+        if modified_files is not None:
+            payload["modified_files"] = modified_files
+        if result.error:
+            payload["error"] = result.content[:300]
+        emit_event(EventKind.TOOL_FINISHED, **payload)
 
     # ------------------------------------------------------------ path guards
 
@@ -459,14 +537,25 @@ class ToolDispatcher:
         hits.extend(await self._content_hits(files, args, pattern, base_rel))
         page = hits[args.offset : args.offset + args.max_results]
         if not page:
-            return ToolResult(f"No matches for {args.query!r} under {args.path}.")
+            return ToolResult(
+                f"No matches for {args.query!r} under {args.path}.",
+                meta={"query": args.query, "path": args.path, "shown": 0, "total_hits": 0},
+            )
         more = len(hits) - args.offset - len(page)
         footer = (
             f"\n… {more} more results; repeat with offset={args.offset + len(page)}"
             if more > 0
             else ""
         )
-        return ToolResult("\n".join(page) + footer)
+        return ToolResult(
+            "\n".join(page) + footer,
+            meta={
+                "query": args.query,
+                "path": args.path,
+                "shown": len(page),
+                "total_hits": len(hits),
+            },
+        )
 
     async def _content_hits(
         self, files: list[str], args: SearchArgs, pattern: re.Pattern[str], base_rel: str
@@ -539,7 +628,8 @@ class ToolDispatcher:
                 if not is_excluded(f)
             ]
             return ToolResult(
-                f"Directory {args.path} ({len(files)} files):\n" + "\n".join(files[:300])
+                f"Directory {args.path} ({len(files)} files):\n" + "\n".join(files[:300]),
+                meta={"path": args.path, "is_dir": True, "file_count": len(files)},
             )
         rel = target.relative_to(self.root).as_posix()
         if not target.is_file():
@@ -565,7 +655,16 @@ class ToolDispatcher:
         header = f"{rel} lines {start}-{end} of {len(lines)}" + (
             f" (truncated; continue with start_line={end + 1})" if truncated else ""
         )
-        return ToolResult(header + "\n" + "\n".join(body))
+        return ToolResult(
+            header + "\n" + "\n".join(body),
+            meta={
+                "path": rel,
+                "is_dir": False,
+                "start_line": start,
+                "end_line": end,
+                "total_lines": len(lines),
+            },
+        )
 
     async def _edit(self, args: EditArgs) -> ToolResult:
         target = await self.writable(args.path, args.operation)
@@ -596,7 +695,23 @@ class ToolDispatcher:
                 n=1,
             )
         )
-        return ToolResult(f"Updated {rel}.\n{_clip(diff, 3000)}", edited=True)
+        added = sum(
+            1 for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")
+        )
+        removed = sum(
+            1 for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")
+        )
+        return ToolResult(
+            f"Updated {rel}.\n{_clip(diff, 3000)}",
+            edited=True,
+            meta={
+                "path": rel,
+                "operation": args.operation,
+                "added_lines": added,
+                "removed_lines": removed,
+                "diff": _clip(diff, 3500),
+            },
+        )
 
     async def _diff(self, args: DiffArgs) -> ToolResult:
         if args.path is not None:
@@ -610,20 +725,25 @@ class ToolDispatcher:
             self.ctx.worktree, self.ctx.checkpoint, paths=paths
         )
         if not text.strip():
-            return ToolResult("No changes relative to the checkpoint.")
+            return ToolResult(
+                "No changes relative to the checkpoint.",
+                meta={"path": args.path, "has_changes": False},
+            )
         if len(text) > MAX_DIFF_CHARS:
             text = text[:MAX_DIFF_CHARS] + "\n…[diff truncated; pass path to see one file]"
-        return ToolResult(text)
+        return ToolResult(text, meta={"path": args.path, "has_changes": True})
 
     async def _verify(self, args: VerifyArgs) -> ToolResult:
         result = await self.ctx.control.verify(args.summary)
+        meta = {"outcome": result.outcome, "stage": result.stage}
         if result.outcome == "no_change":
             return ToolResult(
                 "VERIFY REJECTED: no source changes relative to the checkpoint. "
                 "Implement the objective before verifying. No attempt was used.",
                 gate=result,
+                meta=meta,
             )
-        return ToolResult(describe_gate(result), gate=result)
+        return ToolResult(describe_gate(result), gate=result, meta=meta)
 
     async def _blocked(self, args: BlockedArgs) -> ToolResult:
         missing = tuple(self._clean(p) for p in args.missing_paths)
@@ -633,7 +753,11 @@ class ToolDispatcher:
             missing_paths=missing,
             evidence=args.evidence,
         )
-        return ToolResult("Reported to the planner. Stop here.", outcome=outcome)
+        return ToolResult(
+            "Reported to the planner. Stop here.",
+            outcome=outcome,
+            meta={"reason": args.reason[:300], "missing_paths": list(missing)},
+        )
 
 
 def _apply_replacements(rel: str, text: str, edits: list[Replacement]) -> str:
@@ -672,6 +796,24 @@ def _apply_replacements(rel: str, text: str, edits: list[Replacement]) -> str:
         cursor = end
     pieces.append(text[cursor:])
     return "".join(pieces)
+
+
+def _summarize_args(name: str, args: BaseModel) -> str:
+    if isinstance(args, SearchArgs):
+        where = f" in {args.path}" if args.path != "." else ""
+        return f'"{args.query[:80]}"{where}'
+    if isinstance(args, ReadArgs):
+        return f"{args.path}:{args.start_line}-{args.end_line}"
+    if isinstance(args, EditArgs):
+        detail = f", {len(args.edits)} edits" if args.edits else ""
+        return f"{args.path} ({args.operation}{detail})"
+    if isinstance(args, DiffArgs):
+        return args.path or "all allowed files"
+    if isinstance(args, VerifyArgs):
+        return args.summary[:160] or "(no summary)"
+    if isinstance(args, BlockedArgs):
+        return args.reason[:160]
+    return name
 
 
 def _short_error(exc: Exception) -> str:

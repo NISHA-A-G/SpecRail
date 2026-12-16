@@ -17,6 +17,15 @@ from pathlib import Path
 from typing import Any
 
 from specrail.config import ProjectConfig
+from specrail.events import (
+    EventKind,
+    EventSink,
+    bind_event_sink,
+    bind_step_id,
+    current_event_sink,
+    emit_event,
+    sink_for_control,
+)
 from specrail.inference import Completion, InferenceClient, InferenceError, Message
 from specrail.protocols import StepControlProtocol
 from specrail.schemas import (
@@ -288,82 +297,139 @@ class Agent:
         )
         idle_limit = self.config.budgets.max_tool_turns_without_edit
         idle_turns = 0
+        turn = 0
         log.info("step started", extra={"run_id": run_id, "step_id": step.id})
+        sink = sink_for_control(control)
 
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                return await self._out_of_time(step, worktree, checkpoint, "active-time budget")
-            convo.compact()
-            try:
-                async with asyncio.timeout(remaining):
-                    completion = await self.client.complete(convo.payload(), TOOL_SPECS)
-            except TimeoutError:
-                return await self._out_of_time(step, worktree, checkpoint, "active-time budget")
-            except InferenceError as exc:
-                return StepExecutionOutcome(
-                    summary="Inference endpoint failure",
-                    pause_reason=PauseReason.INFRA_UNAVAILABLE,
-                    evidence=str(exc),
+        with bind_event_sink(sink), bind_step_id(step.id):
+            emit_event(
+                EventKind.STEP_STARTED,
+                objective=step.objective,
+                writes=[w.path for w in step.writes],
+                existing_tests=list(step.existing_tests),
+                new_tests=[t.path for t in step.new_tests],
+                budget_s=round(remaining_budget_s, 1),
+            )
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return await self._out_of_time(step, worktree, checkpoint, "active-time budget")
+                turn += 1
+                if (shortened := convo.compact()) > 0:
+                    emit_event(
+                        EventKind.CONTEXT_COMPACTED,
+                        turn=turn,
+                        shortened=shortened,
+                        estimated_tokens=convo.estimate(),
+                    )
+                emit_event(
+                    EventKind.LLM_WAITING,
+                    turn=turn,
+                    estimated_tokens=convo.estimate(),
+                    context_limit=convo.limit,
                 )
-            await control.record_usage(
-                UsageEvent(
-                    model_id=self.client.model_id,
+                try:
+                    async with asyncio.timeout(remaining):
+                        completion = await self.client.complete(convo.payload(), TOOL_SPECS)
+                except TimeoutError:
+                    return await self._out_of_time(step, worktree, checkpoint, "active-time budget")
+                except InferenceError as exc:
+                    return StepExecutionOutcome(
+                        summary="Inference endpoint failure",
+                        pause_reason=PauseReason.INFRA_UNAVAILABLE,
+                        evidence=str(exc),
+                    )
+                emit_event(
+                    EventKind.LLM_RESPONDED,
+                    turn=turn,
+                    duration_ms=completion.duration_ms,
                     prompt_tokens=completion.prompt_tokens,
                     completion_tokens=completion.completion_tokens,
                     tool_calls=len(completion.tool_calls),
-                    duration_ms=completion.duration_ms,
+                    prose_chars=len(completion.content),
                 )
-            )
-            convo.messages.append(completion.assistant_message())
-            convo.observe(completion)
-
-            if completion.tool_calls:
-                edited = False
-                for call in completion.tool_calls:
-                    result = await dispatcher.dispatch(call.name, call.arguments)
-                    convo.messages.append(
-                        {"role": "tool", "tool_call_id": call.id, "content": result.content}
+                await control.record_usage(
+                    UsageEvent(
+                        model_id=self.client.model_id,
+                        prompt_tokens=completion.prompt_tokens,
+                        completion_tokens=completion.completion_tokens,
+                        tool_calls=len(completion.tool_calls),
+                        duration_ms=completion.duration_ms,
                     )
-                    edited = edited or result.edited
+                )
+                convo.messages.append(completion.assistant_message())
+                convo.observe(completion)
+
+                if completion.tool_calls:
+                    edited = False
+                    for call in completion.tool_calls:
+                        result = await dispatcher.dispatch(
+                            call.name, call.arguments, turn=turn, call_id=call.id
+                        )
+                        convo.messages.append(
+                            {"role": "tool", "tool_call_id": call.id, "content": result.content}
+                        )
+                        edited = edited or result.edited
+                        if result.terminal:
+                            return _finish(result)
+                    idle_turns = 0 if edited else idle_turns + 1
+                else:
+                    result = await self._prose_turn(
+                        dispatcher, step, worktree, completion, turn=turn
+                    )
+                    convo.messages.append({"role": "user", "content": result.content})
                     if result.terminal:
                         return _finish(result)
-                idle_turns = 0 if edited else idle_turns + 1
-            else:
-                result = await self._prose_turn(dispatcher, step, worktree, completion)
-                convo.messages.append({"role": "user", "content": result.content})
-                if result.terminal:
-                    return _finish(result)
-                idle_turns += 1
+                    idle_turns += 1
 
-            if idle_turns >= 2 * idle_limit:
-                return StepExecutionOutcome(
-                    summary=f"No edits in {idle_turns} consecutive turns",
-                    pause_reason=PauseReason.TIME_BUDGET_EXCEEDED,
-                    evidence=await self._diff_evidence(step, worktree, checkpoint),
-                )
-            if idle_turns == idle_limit:
-                convo.messages.append(
-                    {
-                        "role": "user",
-                        "content": f"You have used {idle_turns} turns without editing. Decide "
-                        "now: edit the authorized files, verify, or call blocked with evidence.",
-                    }
-                )
+                if idle_turns >= 2 * idle_limit:
+                    return StepExecutionOutcome(
+                        summary=f"No edits in {idle_turns} consecutive turns",
+                        pause_reason=PauseReason.TIME_BUDGET_EXCEEDED,
+                        evidence=await self._diff_evidence(step, worktree, checkpoint),
+                    )
+                if idle_turns == idle_limit:
+                    emit_event(
+                        EventKind.AGENT_NOTICE,
+                        notice="idle_warning",
+                        turn=turn,
+                        idle_turns=idle_turns,
+                        idle_limit=idle_limit,
+                    )
+                    convo.messages.append(
+                        {
+                            "role": "user",
+                            "content": f"You have used {idle_turns} turns without editing. Decide "
+                            "now: edit the authorized files, verify, or call blocked with evidence.",
+                        }
+                    )
 
     async def _prose_turn(
-        self, dispatcher: ToolDispatcher, step: Step, worktree: Path, completion: Completion
+        self,
+        dispatcher: ToolDispatcher,
+        step: Step,
+        worktree: Path,
+        completion: Completion,
+        *,
+        turn: int | None = None,
     ) -> ToolResult:
         _, changed = await self.workspace.compute_candidate_hash(
             worktree, tuple(w.path for w in step.writes)
         )
         if not changed:
+            emit_event(EventKind.AGENT_NOTICE, notice="prose_no_changes", turn=turn)
             return ToolResult(
                 "No files have changed yet and only a passing verify completes the step. "
                 f"Objective: {step.objective}\nUse the tools to investigate and edit."
             )
+        emit_event(EventKind.AGENT_NOTICE, notice="prose_auto_verify", turn=turn)
         summary = (completion.content or "Changes completed")[:2000]
-        result = await dispatcher.dispatch("verify", json.dumps({"summary": summary}))
+        result = await dispatcher.dispatch(
+            "verify",
+            json.dumps({"summary": summary}),
+            turn=turn,
+            call_id=f"auto_{turn}" if turn is not None else None,
+        )
         result.content = (
             "You replied without a tool call, so the harness verified your current changes.\n"
             + result.content
@@ -422,6 +488,7 @@ class LocalStepControl:
         checkpoint: str,
         max_failed_attempts: int = 3,
         before_first_gate: Callable[[LocalStepControl], Awaitable[None]] | None = None,
+        event_sink: EventSink | None = None,
     ) -> None:
         self.verifier = verifier
         self.workspace = workspace
@@ -432,6 +499,7 @@ class LocalStepControl:
         self.checkpoint = checkpoint
         self.max_failed_attempts = max_failed_attempts
         self.before_first_gate = before_first_gate
+        self.event_sink: EventSink = event_sink or current_event_sink()
         self.failed_attempts = 0
         self.attempts: list[tuple[str, GateResult]] = []
         self.usage: list[UsageEvent] = []
@@ -451,12 +519,31 @@ class LocalStepControl:
             self.worktree, tuple(w.path for w in self.step.writes)
         )
         if not changed:
-            return GateResult(
+            result = GateResult(
                 outcome="no_change", stage="scope", summary="No source changes to verify"
             )
+            self.event_sink.emit(
+                EventKind.VERIFY_FINISHED,
+                step_id=self.step.id,
+                outcome=result.outcome,
+                stage=result.stage,
+                cached=False,
+                changed_paths=[],
+                summary=result.summary,
+            )
+            return result
         key = (self.step.assignment_hash(), digest)
         cached = self._cache.get(key)
         if cached is not None:
+            self.event_sink.emit(
+                EventKind.VERIFY_FINISHED,
+                step_id=self.step.id,
+                outcome=cached.outcome,
+                stage=cached.stage,
+                cached=True,
+                changed_paths=changed,
+                summary=cached.summary,
+            )
             return cached.model_copy(
                 update={
                     "summary": "Identical to an earlier candidate; no attempt used.\n"
@@ -480,6 +567,17 @@ class LocalStepControl:
         if result.outcome in {"passed", "failed"}:
             self._cache[key] = result
         self.attempts.append((digest, result))
+        self.event_sink.emit(
+            EventKind.VERIFY_FINISHED,
+            step_id=self.step.id,
+            outcome=result.outcome,
+            stage=result.stage,
+            cached=False,
+            failed_attempts=self.failed_attempts,
+            max_attempts=self.max_failed_attempts,
+            changed_paths=changed,
+            summary=result.summary,
+        )
         return result
 
     def totals(self) -> dict[str, Any]:
