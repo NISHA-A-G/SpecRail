@@ -564,6 +564,12 @@ async def test_coordinator_writes_events_jsonl_and_watch_renders_clean_output(
     assert res_watch.exit_code == 0
     assert "STEP 1/1 [mul-step]" in res_watch.stdout
     assert "SUCCEEDED" in res_watch.stdout
+    redirected = runner.invoke(app, ["watch", "--last", "--dashboard", "--no-color"])
+    assert redirected.exit_code == 0
+    assert redirected.stdout == res_watch.stdout
+    raw = runner.invoke(app, ["watch", "--last", "--raw"])
+    assert raw.exit_code == 0
+    assert [RunEvent.model_validate_json(line) for line in raw.stdout.splitlines()] == events
 
     storage.close()
 

@@ -6,15 +6,12 @@ import re
 import subprocess
 from collections import deque
 from datetime import datetime
-from typing import TYPE_CHECKING
 
 from rich.panel import Panel
 from rich.text import Text
 
 from specrail.events import EventKind, RunEvent
-
-if TYPE_CHECKING:
-    from specrail.watch import RunRecord
+from specrail.run_history import RunRecord
 
 
 def committed_changes(run: RunRecord) -> list[str]:
