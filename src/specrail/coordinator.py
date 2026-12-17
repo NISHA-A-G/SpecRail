@@ -26,7 +26,6 @@ from pydantic import ValidationError
 from specrail.config import ProjectConfig
 from specrail.events import (
     EventKind,
-    EventSink,
     JsonlEventSink,
     bind_event_sink,
     bind_step_id,
@@ -34,6 +33,7 @@ from specrail.events import (
     summarize_report,
 )
 from specrail.protocols import StepRunnerProtocol, VerifierProtocol, WorkspaceProtocol
+from specrail.recovery import RunRecovery
 from specrail.schemas import (
     GateResult,
     InspectRunRequest,
@@ -50,10 +50,10 @@ from specrail.schemas import (
     StopPlanRequest,
     UpdatePlanRequest,
     UpdatePlanResult,
-    UsageEvent,
     VerificationReport,
     WriteOperation,
 )
+from specrail.step_control import StepControl
 from specrail.storage import (
     AttemptRow,
     RepoLock,
@@ -157,6 +157,7 @@ class Coordinator:
         self.state_dir = private_dir(state_dir)
         self.clock = clock
         self.lock = RepoLock(self.state_dir, config.repo_path)
+        self._recovery = RunRecovery(storage, workspace, self.lock, self._pause)
         self._workers: dict[str, _Worker] = {}
         self._sinks: dict[str, JsonlEventSink] = {}
         self._tg: TaskGroup | None = None
@@ -168,31 +169,7 @@ class Coordinator:
         self._tg = task_group
 
     async def recover(self) -> None:
-        """Reconcile runs left non-terminal by a previous process. Never resumes inference."""
-        runs = self.storage.active_runs(self.config.repo_path)
-        if not runs:
-            return
-        try:
-            self.lock.acquire()
-        except StorageError:
-            log.warning("repo_owned_elsewhere", runs=[r.run_id for r in runs])
-            return
-        for run in runs:
-            try:
-                if run.pending_commit:
-                    await self._reconcile(run)
-                run = self.storage.require_run(run.run_id)
-                if run.state in (RunState.PREPARING, RunState.RUNNING):
-                    self._pause(
-                        run.run_id,
-                        PauseReason.INTERRUPTED,
-                        "The SpecRail server restarted while this run was active. "
-                        "Inspect it, then call resume_plan or stop_plan.",
-                    )
-            except Exception as exc:
-                log.exception("recovery_failed", run_id=run.run_id)
-                if self.storage.require_run(run.run_id).state != RunState.PAUSED:
-                    self._pause(run.run_id, PauseReason.INFRA_UNAVAILABLE, f"Recovery: {exc}")
+        await self._recovery.recover(self.config.repo_path)
 
     async def shutdown(self) -> None:
         workers = list(self._workers.items())
@@ -447,7 +424,7 @@ class Coordinator:
             if request.extend_budget_s:
                 self.storage.update_step(run.run_id, index, budget_extension_s=extension)
         if run.pending_commit:
-            await self._reconcile(run)
+            await self._recovery.reconcile(run)
             run = self.storage.require_run(run.run_id)
             if run.pause_reason == PauseReason.RECONCILIATION_MISMATCH:
                 raise CoordinatorError(run.pause_summary or "Reconciliation mismatch")
@@ -514,7 +491,7 @@ class Coordinator:
 
     async def _prepare(self, run: RunRow) -> bool:
         if run.pending_commit:
-            await self._reconcile(run)
+            await self._recovery.reconcile(run)
             run = self.storage.require_run(run.run_id)
             if run.state == RunState.PAUSED:
                 return False
@@ -718,39 +695,6 @@ class Coordinator:
         )
         return True
 
-    async def _reconcile(self, run: RunRow) -> None:
-        pending = run.pending_commit
-        assert pending is not None
-        head, tree, parent = await self.workspace.inspect_head_tree_and_parent(run.worktree_path)
-        if tree == pending["expected_tree"] and parent == pending["parent_sha"]:
-            self.storage.complete_step(
-                run.run_id,
-                int(pending["step_index"]),
-                commit=head,
-                accepted_tests=frozenset(pending["mandatory_ids"]),
-                changed_paths=list(pending["changed_paths"]),
-            )
-            log.info("commit_reconciled", commit=head)
-        elif head == pending["parent_sha"]:
-            self.storage.update_run(run.run_id, pending_commit_json=None)
-            log.info("commit_not_recorded", parent=head)
-        else:
-            if run.state != RunState.PAUSED:
-                self._pause(
-                    run.run_id,
-                    PauseReason.RECONCILIATION_MISMATCH,
-                    f"Worktree HEAD {head} matches neither the pending commit on "
-                    f"{pending['parent_sha']} nor its parent. Unexplained changes were kept.",
-                )
-            else:
-                # Re-pause through PREPARING so the recorded reason reflects the mismatch.
-                self.storage.set_state(run.run_id, RunState.PREPARING)
-                self._pause(
-                    run.run_id,
-                    PauseReason.RECONCILIATION_MISMATCH,
-                    f"Worktree HEAD {head} does not match the pending commit record.",
-                )
-
     async def _succeed(self, run: RunRow) -> None:
         self.storage.set_state(run.run_id, RunState.SUCCEEDED)
         log.info("run_succeeded", branch=run.branch_name, commit=run.current_commit)
@@ -894,171 +838,6 @@ class Coordinator:
             return value
 
         return type(model).model_validate_json(json.dumps(clean(model.model_dump(mode="json"))))
-
-
-class StepControl:
-    """Bound to one active step. Hashes, deduplicates, gates and persists every candidate."""
-
-    def __init__(
-        self,
-        coordinator: Coordinator,
-        run: RunRow,
-        step: Step,
-        index: int,
-        protected_hashes: dict[str, str],
-        *,
-        event_sink: EventSink | None = None,
-    ) -> None:
-        self._c = coordinator
-        self._run = run
-        self._step = step
-        self._index = index
-        self._protected = protected_hashes
-        self._assignment = step.assignment_hash()
-        self.event_sink: EventSink = event_sink or coordinator._event_sink(run.run_id)
-        self.passing: AttemptRow | None = None
-        self.pause: GateResult | None = None
-        self.closed = False
-
-    async def record_usage(self, event: UsageEvent) -> None:
-        self._c.storage.add_usage(self._run.run_id, self._step.id, event)
-
-    async def verify(self, summary: str) -> GateResult:
-        if self.passing is not None:
-            return self.passing.result
-        if self.pause is not None:
-            return self.pause
-        if self.closed:
-            return GateResult(
-                outcome="failed", stage="scope", summary="This step is no longer active."
-            )
-        c, run, step = self._c, self._run, self._step
-        allowed = tuple(w.path for w in step.writes)
-        digest, paths = await c.workspace.compute_candidate_hash(run.worktree_path, allowed)
-        if not paths:
-            result = GateResult(
-                outcome="no_change",
-                stage="scope",
-                summary=(
-                    "No authorized source file differs from the checkpoint, so nothing was "
-                    f"verified and no attempt was used. Objective: {step.objective}"
-                ),
-            )
-            self.event_sink.emit(
-                EventKind.VERIFY_FINISHED,
-                step_id=step.id,
-                outcome=result.outcome,
-                stage=result.stage,
-                cached=False,
-                changed_paths=[],
-                summary=result.summary,
-            )
-            return result
-        cached = c.storage.find_attempt(run.run_id, self._assignment, digest)
-        if cached is not None:
-            if cached.result.outcome == "passed":
-                self.passing = cached
-            self.event_sink.emit(
-                EventKind.VERIFY_FINISHED,
-                step_id=step.id,
-                outcome=cached.result.outcome,
-                stage=cached.result.stage,
-                cached=True,
-                changed_paths=paths,
-                summary=cached.result.summary,
-            )
-            return cached.result.model_copy(
-                update={
-                    "summary": "Unchanged candidate; returning the earlier result without "
-                    "using another attempt. " + cached.result.summary
-                }
-            )
-
-        result = await c.verifier.run_gate(
-            run.worktree_path,
-            step,
-            self._protected,
-            run.baseline.passed_ids if run.baseline else frozenset(),
-            self._accepted_mandatory(),
-            run.current_commit,
-        )
-        result = self._check_evidence(result)
-        if result.outcome == "no_change":
-            return result
-        failed = c.storage.failed_count(run.run_id, self._assignment)
-        if result.outcome == "failed":
-            failed += 1
-            if failed >= c.config.budgets.max_failed_attempts:
-                result = result.model_copy(
-                    update={
-                        "pause_reason": PauseReason.MAX_ATTEMPTS_REACHED,
-                        "summary": f"Failed candidate {failed} of "
-                        f"{c.config.budgets.max_failed_attempts}; the run is paused for the "
-                        "planner. " + result.summary,
-                    }
-                )
-        with anyio.CancelScope(shield=True):
-            diff = await c.workspace.get_diff(run.worktree_path, run.current_commit)
-        attempt_dir = c._run_dir(run.run_id) / "attempts"
-        stamp = f"{self._index:02d}-{digest[:16]}"
-        diff_path = write_bounded(attempt_dir / f"{stamp}.diff", diff)
-        log_path = write_bounded(attempt_dir / f"{stamp}.json", result.model_dump_json(indent=2))
-        attempt = c.storage.add_attempt(
-            run_id=run.run_id,
-            step_id=step.id,
-            revision=c.storage.require_run(run.run_id).current_revision,
-            assignment_hash=self._assignment,
-            candidate_hash=digest,
-            changed_paths=paths,
-            result=result,
-            diff_file_path=diff_path,
-            log_file_path=log_path,
-            failed_count=failed,
-        )
-        log.info("candidate_verified", outcome=result.outcome, stage=result.stage, failed=failed)
-        self.event_sink.emit(
-            EventKind.VERIFY_FINISHED,
-            step_id=step.id,
-            outcome=result.outcome,
-            stage=result.stage,
-            cached=False,
-            failed_attempts=failed,
-            max_attempts=c.config.budgets.max_failed_attempts,
-            changed_paths=paths,
-            summary=result.summary,
-        )
-        if result.outcome == "passed":
-            self.passing = attempt
-        if result.pause_reason is not None:
-            self.pause = result
-        return result
-
-    def _accepted_mandatory(self) -> frozenset[str]:
-        accepted: set[str] = set()
-        for row in self._c.storage.steps(self._run.run_id):
-            if row.status == "completed":
-                accepted |= row.accepted_tests
-        return frozenset(accepted)
-
-    def _check_evidence(self, result: GateResult) -> GateResult:
-        if result.outcome != "passed":
-            return result
-        missing = [t for t in self._step.existing_tests if t not in result.mandatory_ids]
-        missing += [
-            t.path
-            for t in self._step.new_tests
-            if not any(m.startswith(f"{t.path}::") for m in result.mandatory_ids)
-        ]
-        if not missing:
-            return result
-        return GateResult(
-            outcome="infra_error",
-            stage="complete",
-            summary=f"The verifier reported a pass without mandatory evidence for {missing}.",
-            focused=result.focused,
-            regression=result.regression,
-            pause_reason=PauseReason.INFRA_UNAVAILABLE,
-        )
 
 
 def _digest(plan: Plan) -> str:
