@@ -144,10 +144,16 @@ Open a second terminal in the target repository with the same environment. You c
 
 ```bash
 spec watch                 # Follow an active run or wait for one
+spec watch --dashboard     # Live progress, tests and worker activity (also -d)
+spec watch -d --last       # Review the latest dashboard and result
 spec runs                  # List recent runs and their IDs
 spec watch --last          # Replay the most recently updated run
 spec watch 934c --diffs    # Replace 934c with a unique run ID prefix
 ```
+
+The dashboard shows committed steps, elapsed time, the most recent test stage and reported token use. The context estimate describes the latest model request. On completion, both views summarize the last regression run and compare the starting and final commits, including tests. Run the printed `git diff` command in the target repository. File statistics require the local Git history.
+
+Use the scrolling view for `--diffs`, `--verbose` or `--raw`. Redirecting the dashboard to a file also selects scrolling output.
 
 The watcher prefers the current repository and can fall back to other repositories. Use `--config "$SPECRAIL_CONFIG"` to scope automatic selection to one project. Press **Ctrl+C** to detach while the worker continues. Use `--no-follow` to exit at a pause, `--verbose` for failure details, or `--raw` for JSONL on stdout. Older runs without event logs show only their recorded state. Event logs can contain private source code.
 

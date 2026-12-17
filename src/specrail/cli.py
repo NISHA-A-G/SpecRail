@@ -637,10 +637,20 @@ def watch(
     verbose: Annotated[
         bool, typer.Option("--verbose", "-v", help="Show full test failure tracebacks")
     ] = False,
+    dashboard: Annotated[
+        bool,
+        typer.Option(
+            "--dashboard",
+            "-d",
+            help="Show a live terminal dashboard. Redirected output uses the scrolling log.",
+        ),
+    ] = False,
     raw: Annotated[bool, typer.Option("--raw", help="Print raw JSONL events")] = False,
     no_color: Annotated[bool, typer.Option("--no-color", help="Disable ANSI colors")] = False,
 ) -> None:
     """Watch live progress, tool calls, edited files and test results for a SpecRail run."""
+    if dashboard and (diffs or verbose or raw):
+        raise typer.BadParameter("--dashboard cannot be combined with --diffs, --verbose or --raw")
     repo_path = load_config(config).repo_path if config is not None else None
     preferred = None if repo_path is not None else detect_git_root()
     renderer = EventRenderer(
@@ -659,6 +669,7 @@ def watch(
         last=last,
         wait=wait,
         follow=follow,
+        dashboard=dashboard,
     )
     if code != 0:
         raise typer.Exit(code)

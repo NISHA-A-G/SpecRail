@@ -11,13 +11,14 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
 
 from rich.console import Console
+from rich.live import Live
 from rich.text import Text
 
+from specrail.dashboard import RunView, local_time
 from specrail.events import EventKind, RunEvent
 
 
@@ -59,14 +60,6 @@ class _Style:
 
     def blue(self, text: str) -> str:
         return self._wrap("34", text)
-
-
-def _fmt_ts(iso_ts: str) -> str:
-    try:
-        dt = datetime.fromisoformat(iso_ts)
-        return dt.astimezone().strftime("%H:%M:%S")
-    except ValueError:
-        return iso_ts[11:19] if len(iso_ts) >= 19 else iso_ts
 
 
 def _fmt_duration_s(seconds: float) -> str:
@@ -172,6 +165,16 @@ class EventRenderer:
         width = min(96, self.console.width) if self.console else 74
         self.write_line(self.style.dim("━" * width))
 
+    def write_summary(self, view: RunView, run: RunRecord) -> None:
+        title, *details = view.summary(run)
+        self._rule()
+        tone = self.style.green if run.state == "succeeded" else self.style.yellow
+        self.write_line(tone(self.style.bold(title)))
+        for detail in details:
+            self.write_line(self.style.cyan(detail) if detail.startswith("git diff ") else detail)
+        self._rule()
+        self.stream.flush()
+
     def write_notice(self, text: str, *, tone: str = "dim") -> None:
         if self.raw:
             sys.stderr.write(text + "\n")
@@ -188,7 +191,7 @@ class EventRenderer:
         self.stream.flush()
 
     def _prefix(self, event: RunEvent, badge: str) -> str:
-        return f"{self.style.dim(_fmt_ts(event.ts))}  {badge}"
+        return f"{self.style.dim(local_time(event.ts))}  {badge}"
 
     def _step_label(self, step_id: str | None, *, uppercase_prefix: bool = False) -> str:
         prefix = "STEP" if uppercase_prefix else "Step"
@@ -731,6 +734,8 @@ class RunRecord:
     state: str
     active_step_index: int
     total_steps: int
+    steps: tuple[str, ...]
+    base_commit: str
     current_commit: str
     pause_reason: str | None
     created_at: str
@@ -767,17 +772,21 @@ def _row_to_record(conn: sqlite3.Connection, row: sqlite3.Row) -> RunRecord:
         "SELECT plan_json FROM plan_revisions WHERE run_id = ? AND revision = ?",
         (row["run_id"], row["current_revision"]),
     ).fetchone()
-    total_steps = 0
+    steps: tuple[str, ...] = ()
     if plan_row is not None:
         with contextlib.suppress(ValueError, TypeError):
-            total_steps = len(json.loads(plan_row["plan_json"]).get("steps", ()))
+            steps = tuple(
+                str(step["id"]) for step in json.loads(plan_row["plan_json"]).get("steps", ())
+            )
     return RunRecord(
         run_id=str(row["run_id"]),
         repo_path=Path(str(row["repo_path"])),
         branch_name=str(row["branch_name"]),
         state=str(row["state"]),
         active_step_index=int(row["active_step_index"]),
-        total_steps=total_steps,
+        total_steps=len(steps),
+        steps=steps,
+        base_commit=str(row["base_commit"]),
         current_commit=str(row["current_commit"]),
         pause_reason=str(row["pause_reason"]) if row["pause_reason"] else None,
         created_at=str(row["created_at"]),
@@ -877,9 +886,25 @@ def watch_run(
     last: bool = False,
     wait: bool = True,
     follow: bool = True,
+    dashboard: bool = False,
     poll_interval_s: float = 0.15,
 ) -> int:
     """Attach to a SpecRail run, replay existing events, and stream live updates."""
+    console = (
+        renderer.console if dashboard and not renderer.raw and os.getenv("TERM") != "dumb" else None
+    )
+    live = (
+        Live(
+            console=console,
+            auto_refresh=False,
+            transient=True,
+            redirect_stdout=False,
+            redirect_stderr=False,
+        )
+        if console
+        else None
+    )
+    view = RunView()
     waiting_printed = False
     target: RunRecord | None = None
     try:
@@ -925,23 +950,34 @@ def watch_run(
                             event = RunEvent.model_validate_json(line)
                         except ValueError:
                             continue
-                        renderer.render(event)
+                        if not renderer.raw:
+                            view.observe(event)
+                        if not live and (renderer.raw or event.kind != EventKind.RUN_SUCCEEDED):
+                            renderer.render(event)
                         last_kind = event.kind
 
             if state in terminal or (state == "paused" and not follow):
-                if last_kind == terminal.get(state, EventKind.RUN_PAUSED):
+                if last_kind == terminal.get(state, EventKind.RUN_PAUSED) or final_read:
+                    if live:
+                        live.stop()
+                    if live and console:
+                        console.print(view.panel(current, console.width, console.height))
+                    if last_kind is None:
+                        renderer.write_notice(
+                            f"Run {target.run_id[:8]} · {state.upper()} · {target.branch_name} · No events recorded."
+                        )
+                    elif state in terminal and not renderer.raw:
+                        renderer.write_summary(view, current)
                     return 0
-                # The coordinator commits state just before appending its final event.
-                if final_read:
-                    renderer.write_notice(
-                        f"Run {target.run_id[:8]} · {state.upper()} · {target.branch_name}"
-                        + (" · No events recorded." if last_kind is None else "")
-                    )
-                    return 0
+                # State is committed before the coordinator writes its final event.
                 final_read = True
             else:
                 final_read = False
-            if state == "paused" and follow and not paused_notice_shown:
+            if live and console:
+                if not live.is_started:
+                    live.start()
+                live.update(view.panel(current, console.width, console.height), refresh=True)
+            elif state == "paused" and follow and not paused_notice_shown:
                 renderer.write_notice(
                     f"Run {target.run_id[:8]} paused. Waiting for resume_plan, update_plan, or stop_plan… (Ctrl+C to detach)"
                 )
@@ -950,10 +986,17 @@ def watch_run(
                 paused_notice_shown = False
             time.sleep(poll_interval_s)
     except (LookupError, sqlite3.Error, OSError) as exc:
+        if live:
+            live.stop()
         renderer.write_notice(str(exc), tone="red")
         return 1
     except KeyboardInterrupt:
+        if live:
+            live.stop()
         if not renderer.raw:
             renderer.write_line()
         renderer.write_notice("Detached from watch (any active run continues in the background).")
         return 0
+    finally:
+        if live:
+            live.stop()

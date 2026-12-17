@@ -270,6 +270,7 @@ class Coordinator:
             EventKind.RUN_STARTED,
             branch=run.branch_name,
             goal=plan.goal,
+            model_id=self.config.inference.model_id,
             base_commit=plan.base_commit,
             total_steps=len(plan.steps),
             steps=[s.id for s in plan.steps],
