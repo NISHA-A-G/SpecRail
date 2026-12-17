@@ -178,6 +178,8 @@ Run state, worktrees and diagnostic files live under `$XDG_STATE_HOME/specrail`,
 
 ## Development
 
+Start with the [maintenance guide](docs/architecture.md) for the module map, request lifecycle and focused test commands. [GitHub Actions](.github/workflows/check.yml) runs the Docker-enabled checks on pull requests and pushes to main.
+
 Run these commands from the SpecRail checkout. The default suite uses test doubles for inference and Docker. The optional Docker test requires the Orders API image from step 1.
 
 ```bash

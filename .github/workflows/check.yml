@@ -1,0 +1,31 @@
+name: SpecRail checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.12"
+      - name: Prepare test environment
+        run: |
+          uv python install 3.12
+          git config --global user.name "SpecRail CI"
+          git config --global user.email "specrail-ci@example.invalid"
+          docker build -t specrail-orders-api-test:latest fixtures/orders_api
+      - name: Check lockfile, formatting, types and tests
+        env:
+          SPECRAIL_DOCKER_TESTS: "1"
+        run: ./scripts/check
