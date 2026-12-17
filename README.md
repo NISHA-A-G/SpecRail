@@ -12,7 +12,7 @@ Your checkout stays on its original branch. You review the diff and decide wheth
       Preserve pagination and the existing CSV format.
 ```
 
-[Quick start](#quick-start) · [Your own project](#use-your-own-project) · [Run controls](#run-controls) · [Development](#development)
+[Quick start](#quick-start) · [Your own project](#use-your-own-project) · [Watch a run](#watch-a-run) · [Run controls](#run-controls) · [Development](#development)
 
 ## How a run works
 
@@ -178,17 +178,13 @@ Run state, worktrees and diagnostic files live under `$XDG_STATE_HOME/specrail`,
 
 ## Development
 
-Start with the [maintenance guide](docs/architecture.md) for the module map, request lifecycle and focused test commands. [GitHub Actions](.github/workflows/check.yml) runs the Docker-enabled checks on pull requests and pushes to main.
+The architecture is frozen. Read the [contributor instructions](AGENTS.md) and [module and test map](docs/architecture.md#where-to-make-a-change) before changing the harness.
 
-Run these commands from the SpecRail checkout. The default suite uses test doubles for inference and Docker. The optional Docker test requires the Orders API image from step 1.
+From the repository root, run the default checks with Git and uv. They use test doubles for inference and Docker.
 
 ```bash
+uv python install 3.12
 ./scripts/check
-SPECRAIL_DOCKER_TESTS=1 ./scripts/check
 ```
 
-The [check script](scripts/check) verifies the lockfile, installs the locked environment, and runs Ruff, strict mypy and pytest. After changing the [plan models](src/specrail/schemas.py), regenerate the [skill schema](.claude/skills/spec/plan_schema.json) with `uv run --frozen specrail export-schema`.
-
-- [Example plan](examples/plan.json) illustrates the JSON structure. Its commit and selectors are illustrative.
-- [Component interfaces](src/specrail/protocols.py) define how the coordinator, workspace, verifier and agent interact.
-- [Product specification](docs/Local_Coding_Agent.md) and [engineering blueprint](docs/development.md) record the design and original build plan.
+[GitHub Actions](.github/workflows/check.yml) also runs the [Docker integration check](docs/architecture.md#verification) on pull requests and pushes to main. See the [example plan](examples/plan.json) for a sample request and the [planner skill](.claude/skills/spec/SKILL.md) for the planning workflow.
