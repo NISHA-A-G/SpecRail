@@ -750,3 +750,26 @@ def test_renderer_formats_failed_tests_and_raw_mode() -> None:
     assert "tests/t.py::test_bad" in text
     assert "AssertionError: 1 != 2" in text
     assert "traceback line 1" in text
+
+
+def test_event_sinks_share_sequence_and_redaction(tmp_path: Path) -> None:
+    from specrail.events import CallbackEventSink
+
+    received: list[RunEvent] = []
+    path = tmp_path / "events.jsonl"
+    secrets = ("private-value",)
+    memory = MemoryEventSink(run_id="demo", secrets=secrets)
+    callback = CallbackEventSink(received.append, run_id="demo", secrets=secrets)
+    disk = JsonlEventSink(path, run_id="demo", secrets=secrets)
+    for sink in (memory, callback, disk):
+        for step in ("a", "b"):
+            sink.emit(EventKind.STEP_STARTED, step_id=step, objective="hide private-value")
+    for events in (
+        memory.events,
+        received,
+        [RunEvent.model_validate_json(line) for line in path.read_text().splitlines()],
+    ):
+        assert [(e.seq, e.step_id, e.data["objective"]) for e in events] == [
+            (1, "a", "hide [redacted]"),
+            (2, "b", "hide [redacted]"),
+        ]

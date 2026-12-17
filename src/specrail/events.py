@@ -111,43 +111,19 @@ class NullEventSink:
         return None
 
 
-class MemoryEventSink:
-    def __init__(self, run_id: str = "test", secrets: tuple[str, ...] = ()) -> None:
-        self.run_id = run_id
-        self.secrets = secrets
-        self.events: list[RunEvent] = []
-        self._seq = 0
-        self._lock = threading.Lock()
-
-    def emit(self, kind: EventKind, *, step_id: str | None = None, **data: object) -> None:
-        with self._lock:
-            self._seq += 1
-            sanitized = _sanitize(data, self.secrets)
-            payload = sanitized if isinstance(sanitized, dict) else {}
-            self.events.append(
-                RunEvent(
-                    ts=_utcnow(),
-                    seq=self._seq,
-                    run_id=self.run_id,
-                    step_id=step_id,
-                    kind=kind,
-                    data=payload,
-                )
-            )
-
-
 class CallbackEventSink:
     def __init__(
         self,
         callback: Callable[[RunEvent], None],
         *,
         run_id: str = "local",
+        start_seq: int = 0,
         secrets: tuple[str, ...] = (),
     ) -> None:
         self._callback = callback
         self.run_id = run_id
         self.secrets = secrets
-        self._seq = 0
+        self._seq = start_seq
         self._lock = threading.Lock()
 
     def emit(self, kind: EventKind, *, step_id: str | None = None, **data: object) -> None:
@@ -166,13 +142,10 @@ class CallbackEventSink:
             self._callback(event)
 
 
-class CompositeEventSink:
-    def __init__(self, *sinks: EventSink) -> None:
-        self._sinks = sinks
-
-    def emit(self, kind: EventKind, *, step_id: str | None = None, **data: object) -> None:
-        for sink in self._sinks:
-            sink.emit(kind, step_id=step_id, **data)
+class MemoryEventSink(CallbackEventSink):
+    def __init__(self, run_id: str = "test", secrets: tuple[str, ...] = ()) -> None:
+        self.events: list[RunEvent] = []
+        super().__init__(self.events.append, run_id=run_id, secrets=secrets)
 
 
 def _last_seq(path: Path) -> int:
@@ -189,7 +162,7 @@ def _last_seq(path: Path) -> int:
     return count
 
 
-class JsonlEventSink:
+class JsonlEventSink(CallbackEventSink):
     """Thread-safe, bounded, append-only JSONL event writer inside a private run directory."""
 
     def __init__(
@@ -201,34 +174,24 @@ class JsonlEventSink:
         start_seq: int | None = None,
     ) -> None:
         self.path = path
-        self.run_id = run_id
-        self.secrets = secrets
-        self._lock = threading.Lock()
-        self._seq = _last_seq(path) if start_seq is None else start_seq
+        super().__init__(
+            self._append,
+            run_id=run_id,
+            secrets=secrets,
+            start_seq=_last_seq(path) if start_seq is None else start_seq,
+        )
 
-    def emit(self, kind: EventKind, *, step_id: str | None = None, **data: object) -> None:
-        with self._lock:
-            self._seq += 1
-            sanitized = _sanitize(data, self.secrets)
-            payload = sanitized if isinstance(sanitized, dict) else {}
-            event = RunEvent(
-                ts=_utcnow(),
-                seq=self._seq,
-                run_id=self.run_id,
-                step_id=step_id,
-                kind=kind,
-                data=payload,
-            )
-            line = event.model_dump_json() + "\n"
-            try:
-                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(line)
-                    handle.flush()
-            except OSError:
-                # Observability must never abort an active run.
-                return
+    def _append(self, event: RunEvent) -> None:
+        line = event.model_dump_json() + "\n"
+        try:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(line)
+                handle.flush()
+        except OSError:
+            # Observability must never abort an active run.
+            return
 
 
 _NULL_SINK = NullEventSink()
