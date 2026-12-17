@@ -198,8 +198,9 @@ async def run_qualification(
     event_sink: EventSink | None = None,
 ) -> dict[str, Any]:
     from specrail.agent import Agent, LocalStepControl
+    from specrail.docker_runner import DockerRunner, snapshot_worktree
     from specrail.inference import InferenceClient
-    from specrail.verifier import DockerRunner, Verifier, snapshot_worktree
+    from specrail.verifier import Verifier
     from specrail.workspace import Workspace
 
     sink: EventSink = event_sink or NullEventSink()

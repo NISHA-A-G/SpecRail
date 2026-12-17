@@ -141,8 +141,8 @@ def _version(*cmd: str) -> str | None:
 
 
 async def _check_env(cfg: ProjectConfig) -> list[tuple[str, bool, str]]:
+    from specrail.docker_runner import DockerRunner, InfrastructureError, snapshot_commit
     from specrail.inference import InferenceClient, InferenceError
-    from specrail.verifier import DockerRunner, InfrastructureError, snapshot_commit
 
     results: list[tuple[str, bool, str]] = []
     for label, cmd in (
