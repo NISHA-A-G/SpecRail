@@ -779,3 +779,32 @@ def test_event_sinks_share_sequence_and_redaction(tmp_path: Path) -> None:
             (1, "a", "hide [redacted]"),
             (2, "b", "hide [redacted]"),
         ]
+
+
+def test_history_prefers_current_repo_and_honors_explicit_scope(
+    tmp_path: Path, sample_plan: Plan
+) -> None:
+    storage = Storage(tmp_path / "specrail.sqlite3")
+    try:
+        for name in ("first", "second"):
+            storage.create_run(
+                run_id=name,
+                request_id=name,
+                plan_digest=name,
+                repo_path=tmp_path / name,
+                branch_name="specrail/" + name,
+                worktree_path=tmp_path / "worktrees" / name,
+                plan=sample_plan,
+            )
+        storage.set_state("first", RunState.STOPPED, stop_reason="done")
+        first = resolve_run(tmp_path, "first")
+        second = resolve_run(tmp_path, "second")
+        assert first and second
+        assert first.steps == tuple(s.id for s in sample_plan.steps)
+        assert resolve_run(tmp_path, preferred_repo=tmp_path / "first") == second
+        assert resolve_run(tmp_path, repo_path=tmp_path / "first") is None
+        assert resolve_run(tmp_path, last=True, preferred_repo=tmp_path / "first") == first
+        assert resolve_run(tmp_path, last=True, repo_path=tmp_path / "missing") is None
+        assert list_runs(tmp_path, repo_path=tmp_path / "second") == [second]
+    finally:
+        storage.close()
