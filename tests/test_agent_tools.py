@@ -14,8 +14,16 @@ from typing import Any, cast
 import httpx2
 import openai
 import pytest
+from pydantic import SecretStr
 
-from specrail.agent import SYSTEM_PROMPT, Agent, Conversation, LocalStepControl, build_brief
+from specrail.agent import (
+    SYSTEM_PROMPT,
+    Agent,
+    Conversation,
+    LocalStepControl,
+    _sanitize_messages,
+    build_brief,
+)
 from specrail.cli import QUALIFY_STEP, RECOVERY_TEST
 from specrail.config import ProjectConfig, context_limits
 from specrail.inference import Completion, InferenceClient, InferenceError, Message, ToolCall
@@ -961,6 +969,10 @@ async def test_external_paths_and_trailing_newline_feedback(tmp_path: Path) -> N
     )
     assert not no_nl.error
     assert "does not end with a trailing newline" in no_nl.content
+    assert "\\ No newline at end of file" in no_nl.content
+    assert (no_nl.meta["added_lines"], no_nl.meta["removed_lines"]) == (1, 1)
+    read_no_nl = await tools.dispatch("read", json.dumps({"path": "src/orders_api/service.py"}))
+    assert "[EOF: no trailing newline]" in read_no_nl.content
 
     create_step = QUALIFY_STEP.model_copy(
         update={
@@ -986,17 +998,38 @@ async def test_external_paths_and_trailing_newline_feedback(tmp_path: Path) -> N
     assert not missing_eof.error
     assert "does not end with a trailing newline" in missing_eof.content
 
+    extra_eof = await create_tools.dispatch(
+        "edit",
+        json.dumps(
+            {
+                "path": "src/orders_api/new_mod.py",
+                "operation": "edit",
+                "edits": [{"old_str": "VALUE = 1", "new_str": "VALUE = 1\n\n"}],
+            }
+        ),
+    )
+    assert not extra_eof.error and "ends with trailing blank line(s)" in extra_eof.content
+    assert "\\ No newline at end of file" in extra_eof.content
+    read_extra = await create_tools.dispatch(
+        "read", json.dumps({"path": "src/orders_api/new_mod.py"})
+    )
+    assert "[EOF: 1 trailing blank line(s)]" in read_extra.content
+
     with_eof = await create_tools.dispatch(
         "edit",
         json.dumps(
             {
                 "path": "src/orders_api/new_mod.py",
                 "operation": "edit",
-                "edits": [{"old_str": "VALUE = 1", "new_str": "VALUE = 1\n"}],
+                "edits": [{"old_str": "VALUE = 1\n\n", "new_str": "VALUE = 1\n"}],
             }
         ),
     )
     assert not with_eof.error and "trailing newline" not in with_eof.content
+    read_clean = await create_tools.dispatch(
+        "read", json.dumps({"path": "src/orders_api/new_mod.py"})
+    )
+    assert "[EOF:" not in read_clean.content
 
     empty_file = await create_tools.dispatch(
         "edit",
@@ -1009,3 +1042,231 @@ async def test_external_paths_and_trailing_newline_feedback(tmp_path: Path) -> N
         ),
     )
     assert not empty_file.error and "trailing newline" not in empty_file.content
+
+
+async def test_continuous_conversation_across_steps_pause_and_reset(tmp_path: Path) -> None:
+    cfg, workspace, worktree, base = await make_worktree(tmp_path)
+    cfg = cfg.model_copy(
+        update={
+            "inference": cfg.inference.model_copy(update={"api_key": SecretStr("super-secret-key")})
+        }
+    )
+    convo_path = tmp_path / "state" / "conversation.json"
+    step0 = Step(
+        id="step-zero",
+        objective="Add a helper note in time_utils",
+        instructions="Keep time_utils clean.",
+        writes=(
+            WritePermission(path="src/orders_api/time_utils.py", operation=WriteOperation.EDIT),
+        ),
+        existing_tests=("tests/test_orders.py::test_pagination",),
+    )
+    passed = GateResult(
+        outcome="passed",
+        stage="complete",
+        summary="all mandatory cases passed",
+        focused=VerificationReport(
+            exitstatus=0,
+            collected=("tests/test_orders.py::test_pagination",),
+            collect_errors=(),
+            outcomes={
+                "tests/test_orders.py::test_pagination": CaseResult(
+                    phases={
+                        p: PhaseResult(outcome="passed", duration=0.01)
+                        for p in ("setup", "call", "teardown")
+                    }
+                )
+            },
+        ),
+        mandatory_ids=frozenset({"tests/test_orders.py::test_pagination"}),
+    )
+
+    client0 = ScriptedClient(
+        cfg,
+        [
+            call("read", path="src/orders_api/time_utils.py"),
+            call(
+                "edit",
+                path="src/orders_api/time_utils.py",
+                operation="edit",
+                edits=[
+                    {
+                        "old_str": "def to_iso_utc(",
+                        "new_str": "# step 0 helper\ndef to_iso_utc(",
+                    }
+                ],
+            ),
+            call("verify", summary="verify step 0 super-secret-key"),
+        ],
+    )
+    outcome0 = await Agent(cfg, client=client0, workspace=workspace).run_step(
+        "run-1",
+        "overall goal",
+        (),
+        ScriptedControl([passed]),
+        step0,
+        worktree,
+        "",
+        EMPTY_REPORT,
+        600,
+        conversation_path=convo_path,
+    )
+    assert outcome0.pause_reason is None
+    assert convo_path.is_file()
+    raw_saved = convo_path.read_text(encoding="utf-8")
+    assert "super-secret-key" not in raw_saved
+    saved_payload = json.loads(raw_saved)
+    assert saved_payload["last_outcome"] == "passed"
+    assert saved_payload["had_wip"] is False
+
+    # Commit step 0 to advance checkpoint before starting step 1.
+    await workspace.stage_and_write_tree(worktree, ["src/orders_api/time_utils.py"])
+    c1 = await workspace.commit_staged(worktree, "specrail(step-zero): done")
+    assert c1 != base
+
+    step1 = Step(
+        id="step-one",
+        objective="Expose summary in service",
+        instructions="Build on time_utils without modifying it.",
+        writes=(WritePermission(path="src/orders_api/service.py", operation=WriteOperation.EDIT),),
+        existing_tests=("tests/test_orders.py::test_pagination",),
+    )
+    # Step 1 makes a WIP edit then pauses via blocked.
+    client1 = ScriptedClient(
+        cfg,
+        [
+            call(
+                "edit",
+                path="src/orders_api/service.py",
+                operation="edit",
+                edits=[{"old_str": "EXPORT_BATCH_SIZE = 50", "new_str": "EXPORT_BATCH_SIZE = 25"}],
+            ),
+            call("blocked", reason="need extra permission"),
+        ],
+    )
+    outcome1 = await Agent(cfg, client=client1, workspace=workspace).run_step(
+        "run-1",
+        "overall goal",
+        (),
+        ScriptedControl([]),
+        step1,
+        worktree,
+        "- step-zero at " + c1[:12] + ": Add helper",
+        EMPTY_REPORT,
+        600,
+        conversation_path=convo_path,
+    )
+    assert outcome1.pause_reason == PauseReason.AGENT_BLOCKED
+    # First request in step 1 retained all prior step-0 messages verbatim at index 0..n-1.
+    step1_opening = client1.requests[0]
+    assert len(step1_opening) > len(client0.requests[-1]) + 2
+    assert step1_opening[: len(client0.requests[-1])] == client0.requests[-1]
+    transition_msg = step1_opening[-1]["content"]
+    assert transition_msg.startswith("# Step transition")
+    assert "step-zero" in transition_msg and c1[:12] in transition_msg
+    assert "# Goal\noverall goal" not in transition_msg
+    assert json.loads(convo_path.read_text(encoding="utf-8"))["had_wip"] is True
+
+    # Simulate update_plan resetting the worktree to checkpoint before resuming step 1.
+    await workspace.reset_to_commit(worktree, c1)
+    client1_reset = ScriptedClient(cfg, [call("blocked", reason="checked after reset")])
+    outcome1_reset = await Agent(cfg, client=client1_reset, workspace=workspace).run_step(
+        "run-1",
+        "overall goal",
+        (),
+        ScriptedControl([]),
+        step1,
+        worktree,
+        "- step-zero at " + c1[:12] + ": Add helper",
+        EMPTY_REPORT,
+        600,
+        conversation_path=convo_path,
+    )
+    assert outcome1_reset.pause_reason == PauseReason.AGENT_BLOCKED
+    assert "# Step resumed (worktree reset)" in client1_reset.requests[0][-1]["content"]
+    assert any("EXPORT_BATCH_SIZE = 25" in json.dumps(m) for m in client1_reset.requests[0][:-1])
+
+    # Now resume with WIP preserved on disk (no reset).
+    (worktree / "src/orders_api/service.py").write_text(
+        (worktree / "src/orders_api/service.py").read_text() + "\n# WIP\n"
+    )
+    client1_wip = ScriptedClient(
+        cfg,
+        [call("verify", summary="ship"), call("blocked", reason="after verify")],
+    )
+    await Agent(cfg, client=client1_wip, workspace=workspace).run_step(
+        "run-1",
+        "overall goal",
+        (),
+        ScriptedControl([passed]),
+        step1,
+        worktree,
+        "- step-zero at " + c1[:12] + ": Add helper",
+        EMPTY_REPORT,
+        600,
+        conversation_path=convo_path,
+    )
+    resumed_msg = client1_wip.requests[0][-1]["content"]
+    assert resumed_msg.startswith("# Step resumed\n")
+    assert "worktree reset" not in resumed_msg
+    assert "# Uncommitted worktree changes" in resumed_msg
+
+
+def test_sanitize_messages_and_compaction_pins_active_step_brief() -> None:
+    broken = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "# Goal\ng"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "file body"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c2", "type": "function", "function": {"name": "edit", "arguments": "{}"}}
+            ],
+        },
+        # Interrupted before tool reply for c2 arrived.
+    ]
+    cleaned = _sanitize_messages(broken)
+    assert cleaned is not None and len(cleaned) == 4
+
+    convo = Conversation("sys", "# Goal\ng", context_window=32_768, max_output=4_096)
+    convo.messages.append({"role": "user", "content": "a" * 3000})
+    convo.messages.append({"role": "assistant", "content": "step 0 done"})
+    convo.messages.append(
+        {
+            "role": "user",
+            "content": "# Step transition\nKeep this active brief\n\n# Objective\nX" + ("z" * 400),
+        }
+    )
+    for idx in range(25):
+        call_id = f"r_{idx}"
+        convo.messages.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": "read", "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+        convo.messages.append(
+            {"role": "tool", "tool_call_id": call_id, "content": f"f.py lines 1-100\n{'x' * 5000}"}
+        )
+    assert convo.compact() > 0
+    step_briefs = [
+        m["content"]
+        for m in convo.messages
+        if m["role"] == "user" and str(m.get("content", "")).startswith("# Step transition")
+    ]
+    assert len(step_briefs) == 1 and "Keep this active brief" in step_briefs[0]

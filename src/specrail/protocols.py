@@ -61,6 +61,7 @@ class StepRunnerProtocol(Protocol):
         *,
         prior_attempts: tuple[GateResult, ...] = (),
         failed_attempts: int = 0,
+        conversation_path: Path | None = None,
     ) -> StepExecutionOutcome: ...
 
 

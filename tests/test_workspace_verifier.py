@@ -561,11 +561,15 @@ def test_verifier_check_commands_pass_fail_and_missing_runner(tmp_path: Path) ->
                 )
             }
         )
+        service_path = worktree / "src/orders_api/service.py"
+        service_path.write_text(service_path.read_text().rstrip("\n"))
         failed = await verifier.run_gate(
             worktree, QUALIFY_STEP, hashes, baseline, frozenset(), base
         )
         assert (failed.outcome, failed.stage) == ("failed", "checks")
         assert "lint err" in failed.summary and "fmt err" in failed.summary
+        assert "src/orders_api/service.py (missing trailing newline)" in failed.summary
+        service_path.write_text(service_path.read_text() + "\n")
         baseline_fail = await verifier.run_checks(worktree)
         assert baseline_fail is not None and "lint err" in baseline_fail
 

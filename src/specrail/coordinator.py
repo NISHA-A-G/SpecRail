@@ -656,6 +656,7 @@ class Coordinator:
                         remaining_budget_s=remaining,
                         prior_attempts=prior_attempts,
                         failed_attempts=failed_count,
+                        conversation_path=self._run_dir(run.run_id) / "conversation.json",
                     )
             finally:
                 control.closed = True

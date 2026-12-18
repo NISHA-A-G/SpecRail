@@ -266,6 +266,7 @@ class ScriptedRunner:
         *,
         prior_attempts: tuple[GateResult, ...] = (),
         failed_attempts: int = 0,
+        conversation_path: Path | None = None,
     ) -> StepExecutionOutcome:
         self.calls.append(
             {
@@ -277,6 +278,7 @@ class ScriptedRunner:
                 "budget": remaining_budget_s,
                 "prior_attempts": prior_attempts,
                 "failed_attempts": failed_attempts,
+                "conversation_path": conversation_path,
             }
         )
         await control.record_usage(
@@ -819,6 +821,17 @@ async def test_baseline_check_commands_pause_before_inference(
         assert status.pause_reason == PauseReason.BASELINE_FAILED
         assert status.pause_summary and "UP017" in status.pause_summary
         assert h.runner.calls == []
+
+
+async def test_coordinator_passes_per_run_conversation_path(
+    project_config: ProjectConfig, sample_plan: Plan, tmp_path: Path
+) -> None:
+    async with harness(project_config, sample_plan, tmp_path) as h:
+        run_id = await h.start()
+        assert await h.settle(run_id) == RunState.SUCCEEDED
+        paths = [call["conversation_path"] for call in h.runner.calls]
+        expected = h.state_dir / "runs" / run_id / "conversation.json"
+        assert paths == [expected, expected]
 
 
 async def test_status_during_run_and_stop_cancels_cleanly(

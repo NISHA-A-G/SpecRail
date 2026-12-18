@@ -527,7 +527,8 @@ class ToolDispatcher:
         data = target.read_bytes()
         if is_binary(data):
             raise ToolArgumentError(f"{rel} is a binary file")
-        lines = data.decode("utf-8", errors="replace").splitlines()
+        text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines()
         start = min(args.start_line, max(len(lines), 1))
         requested_end = (
             args.end_line
@@ -548,8 +549,15 @@ class ToolDispatcher:
         header = f"{rel} lines {start}-{end} of {len(lines)}" + (
             f" (truncated; continue with start_line={end + 1})" if truncated else ""
         )
+        eof_note = ""
+        if not truncated and text:
+            trailing_nl = len(text) - len(text.rstrip("\n"))
+            if trailing_nl == 0:
+                eof_note = "\n[EOF: no trailing newline]"
+            elif trailing_nl > 1:
+                eof_note = f"\n[EOF: {trailing_nl - 1} trailing blank line(s)]"
         return ToolResult(
-            header + "\n" + "\n".join(body),
+            header + "\n" + "\n".join(body) + eof_note,
             meta={
                 "path": rel,
                 "is_dir": False,
@@ -580,7 +588,8 @@ class ToolDispatcher:
                 raise ToolArgumentError("the replacements leave the file unchanged")
             atomic_write_bytes(target, new_text.encode())
         diff = "".join(
-            difflib.unified_diff(
+            line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
+            for line in difflib.unified_diff(
                 old_text.splitlines(keepends=True),
                 new_text.splitlines(keepends=True),
                 f"a/{rel}",
@@ -611,6 +620,11 @@ class ToolDispatcher:
                 )
             if new_text and not new_text.endswith("\n"):
                 newline_note = f"\nNote: {rel} does not end with a trailing newline."
+            elif new_text.endswith("\n\n"):
+                newline_note = (
+                    f"\nNote: {rel} ends with trailing blank line(s); "
+                    "Python formatters expect a single trailing newline."
+                )
         meta: dict[str, Any] = {
             "path": rel,
             "operation": args.operation,

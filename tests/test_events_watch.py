@@ -465,6 +465,7 @@ class _CoordRunner:
         *,
         prior_attempts: tuple[GateResult, ...] = (),
         failed_attempts: int = 0,
+        conversation_path: Path | None = None,
     ) -> StepExecutionOutcome:
         self.world.files["src/demo_app/math_ops.py"] = (
             "def add(a, b): return a + b\ndef mul(): pass\n"

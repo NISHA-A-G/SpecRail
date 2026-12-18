@@ -90,7 +90,9 @@ def build_server(coordinator: Coordinator) -> MCPServer[Coordinator]:
     async def start_plan(request_id: str, plan: PlanArg) -> StartPlanResult:
         """Validate a typed plan, reserve the repository and start the background run.
 
-        Idempotent on request_id. Returns immediately; poll with get_status.
+        Rules: each step requires >=1 source path in `writes` (never tests/configs; no empty
+        test-only steps) and >=1 check in `existing_tests` (exact `path.py::test_name` node
+        IDs, never bare filenames) or `new_tests` (fresh `.py` modules). Returns immediately.
         """
         return await _call(
             lambda: coordinator.start_plan(StartPlanRequest(request_id=request_id, plan=plan))
@@ -139,8 +141,10 @@ def build_server(coordinator: Coordinator) -> MCPServer[Coordinator]:
     ) -> UpdatePlanResult:
         """Replace the unfinished steps of a paused run. Completed steps are immutable.
 
-        Changing the active step's objective, instructions, writes or tests resets it to the
-        checkpoint with a fresh attempt budget. Renaming it or editing later steps does not.
+        Every step in `remaining_steps` follows the same rules (`>=1` source file in `writes`,
+        exact `::` node IDs in `existing_tests`). Changing the active step's objective,
+        instructions, writes or tests resets its attempts; renaming it or editing later steps
+        does not.
         """
         return await _call(
             lambda: coordinator.update_plan(

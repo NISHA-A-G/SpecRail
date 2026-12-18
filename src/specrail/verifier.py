@@ -511,6 +511,21 @@ class Verifier:
                 failures.append(f"Check `{cmd_str}` failed (exit {res.returncode}):\n{body}")
         if not failures:
             return None, None
+        eof_issues: list[str] = []
+        if step is not None:
+            for write in step.writes:
+                if not write.path.endswith(".py"):
+                    continue
+                target = resolve_inside(snapshot, write.path)
+                if not target.is_file():
+                    continue
+                raw = target.read_bytes()
+                if raw and not raw.endswith(b"\n"):
+                    eof_issues.append(f"{write.path} (missing trailing newline)")
+                elif raw.endswith(b"\n\n"):
+                    eof_issues.append(f"{write.path} (extra trailing blank line(s))")
+        if eof_issues:
+            failures.append("Trailing newline issues in changed files: " + ", ".join(eof_issues))
         return _clip("\n\n".join(failures), self._limits.failure_report_chars), None
 
     async def _control(
