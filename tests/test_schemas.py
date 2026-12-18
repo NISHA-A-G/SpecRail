@@ -12,8 +12,10 @@ from pydantic import ValidationError
 from specrail.coordinator import _expected_missing_symbol, plan_from_payload, redact
 from specrail.mcp_server import PlanArg, StepsArg
 from specrail.schemas import (
+    AttemptDiff,
     CaseResult,
     GateResult,
+    InspectRunResult,
     PauseReason,
     PhaseResult,
     Plan,
@@ -132,6 +134,33 @@ def test_status_result_serializes_for_structured_output() -> None:
     assert RunStatusResult.model_validate_json(status.model_dump_json()) == status
     legacy = status.model_dump_json(exclude={"pause_summary"})
     assert RunStatusResult.model_validate_json(legacy).pause_summary is None
+
+
+def test_inspect_run_result_serializes_and_accepts_legacy_payloads() -> None:
+    result = InspectRunResult(
+        run_id="r",
+        objective="obj",
+        checkpoint="a" * 40,
+        changed_paths=("src/a.py",),
+        diff="--- a/src/a.py\n+++ b/src/a.py",
+        page=1,
+        total_pages=1,
+        pre_edit_evidence=None,
+        attempts=(),
+        attempt_index=0,
+        attempt_diffs=(
+            AttemptDiff(
+                attempt_index=0,
+                candidate_hash="h0",
+                changed_paths=("src/a.py",),
+                diff_lines=2,
+            ),
+        ),
+    )
+    assert InspectRunResult.model_validate_json(result.model_dump_json()) == result
+    legacy = result.model_dump_json(exclude={"attempt_index", "attempt_diffs"})
+    decoded = InspectRunResult.model_validate_json(legacy)
+    assert decoded.attempt_index is None and decoded.attempt_diffs == ()
 
 
 @pytest.mark.parametrize(

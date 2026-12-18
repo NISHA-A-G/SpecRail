@@ -106,12 +106,23 @@ def build_server(coordinator: Coordinator) -> MCPServer[Coordinator]:
         return await _call(status)
 
     @server.tool(structured_output=True)
-    async def inspect_run(run_id: str, page: int = 1, page_size: int = 120) -> InspectRunResult:
-        """Return evidence for the active or latest step: paginated diff, pre-edit report and
-        every gate result for the current assignment."""
+    async def inspect_run(
+        run_id: str,
+        page: int = 1,
+        page_size: int = 120,
+        attempt_index: int | None = None,
+    ) -> InspectRunResult:
+        """Return evidence for the active or latest step: paginated diff (live worktree by
+        default, or recorded attempt at attempt_index), per-attempt diff metadata, pre-edit
+        report and every gate result for the current assignment."""
         return await _call(
             lambda: coordinator.inspect_run(
-                InspectRunRequest(run_id=run_id, page=page, page_size=page_size)
+                InspectRunRequest(
+                    run_id=run_id,
+                    page=page,
+                    page_size=page_size,
+                    attempt_index=attempt_index,
+                )
             )
         )
 

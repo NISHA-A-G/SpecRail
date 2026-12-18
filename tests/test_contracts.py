@@ -52,6 +52,27 @@ def test_protected_paths(sample_plan: Plan, project_config: ProjectConfig, bad: 
         project_config.check_plan_paths(Plan.model_validate_json(json.dumps(data)))
 
 
+def test_check_plan_paths_reports_all_violations(
+    sample_plan: Plan, project_config: ProjectConfig
+) -> None:
+    data = sample_plan.model_dump(mode="json")
+    data["steps"][0]["writes"][0]["path"] = "docs/auth.md"
+    data["steps"][0]["new_tests"][0]["path"] = "tests/conftest.py"
+    data["steps"][1]["writes"][0]["path"] = "pyproject.toml"
+    data["steps"][1]["new_tests"][0]["path"] = "src/orders_api/test_wrong_root.py"
+    plan = Plan.model_validate_json(json.dumps(data))
+    with pytest.raises(ValueError, match="Unauthorized") as excinfo:
+        project_config.check_plan_paths(plan)
+    message = str(excinfo.value)
+    for bad in (
+        "docs/auth.md",
+        "tests/conftest.py",
+        "pyproject.toml",
+        "src/orders_api/test_wrong_root.py",
+    ):
+        assert bad in message
+
+
 def test_creation_then_edit(sample_plan: Plan) -> None:
     data = sample_plan.model_dump(mode="json")
     data["steps"][0]["writes"][1]["operation"] = "create"
@@ -191,10 +212,21 @@ def test_duplicate_steps_and_test_modules(sample_plan: Plan) -> None:
 
 
 def test_mcp_requests(sample_plan: Plan) -> None:
-    from specrail.schemas import ResumePlanRequest, StartPlanRequest, UpdatePlanRequest
+    from specrail.schemas import (
+        InspectRunRequest,
+        ResumePlanRequest,
+        StartPlanRequest,
+        UpdatePlanRequest,
+    )
 
     request = StartPlanRequest(request_id="1", plan=sample_plan)
     assert StartPlanRequest.model_validate_json(request.model_dump_json()) == request
+    inspect_req = InspectRunRequest(run_id="run", attempt_index=0)
+    assert InspectRunRequest.model_validate_json(inspect_req.model_dump_json()) == inspect_req
+    with pytest.raises(ValidationError):
+        InspectRunRequest(run_id="run", attempt_index=-1)
+    with pytest.raises(ValidationError):
+        InspectRunRequest.model_validate({"run_id": "run", "attempt_index": True})
     with pytest.raises(ValidationError):
         ResumePlanRequest(run_id="run", expected_revision=1, extend_budget_s=-1)
     with pytest.raises(ValidationError):

@@ -572,6 +572,10 @@ async def test_start_is_idempotent_and_reservation_blocks_competitors(
             ),
             "overwrite a tracked file",
         ),
+        (
+            lambda h: h.world.commits[h.plan.base_commit].pop("tests/test_orders.py"),
+            r"existing test module tests/test_orders\.py",
+        ),
     ],
 )
 async def test_rejected_submission_runs_no_inference(
@@ -597,6 +601,44 @@ async def test_unauthorized_write_is_rejected_at_submission(
         with pytest.raises(CoordinatorError, match="Unauthorized"):
             await h.start(plan)
         assert h.runner.calls == []
+
+
+async def test_existing_tests_module_checked_at_submission_and_update(
+    project_config: ProjectConfig, sample_plan: Plan, tmp_path: Path
+) -> None:
+    async with harness(project_config, sample_plan, tmp_path) as h:
+        # Step 0 cannot reference its own unmaterialized new_tests module as an existing test.
+        self_ref = with_step(
+            sample_plan, 0, existing_tests=["tests/test_date_range.py::test_reversed_bounds"]
+        )
+        with pytest.raises(CoordinatorError, match=r"tests/test_date_range\.py"):
+            await h.start(self_ref)
+
+        # Step 1 may reference a new_tests module created by step 0.
+        chained = with_step(
+            sample_plan,
+            1,
+            existing_tests=[
+                *sample_plan.steps[1].existing_tests,
+                "tests/test_date_range.py::test_reversed_bounds",
+            ],
+        )
+        h.runner.candidates["listing"] = ["BAD1", "BAD2", "BAD3"]
+        run_id = await h.start(chained)
+        assert await h.settle(run_id) == RunState.PAUSED
+
+        bad_step0 = chained.steps[0].model_copy(
+            update={"existing_tests": ("tests/test_missing.py::test_nope",)}
+        )
+        with pytest.raises(CoordinatorError, match=r"tests/test_missing\.py"):
+            await h.coord.update_plan(
+                UpdatePlanRequest(
+                    run_id=run_id,
+                    expected_revision=1,
+                    remaining_steps=(bad_step0, chained.steps[1]),
+                    reason="missing existing test",
+                )
+            )
 
 
 async def test_no_change_and_duplicate_candidates_are_free(
@@ -952,6 +994,61 @@ async def test_inspect_run_paginates_and_redacts(
             await h.coord.inspect_run(InspectRunRequest(run_id=run_id, page=99))
 
 
+async def test_inspect_run_retrieves_per_attempt_diffs_and_metadata(
+    project_config: ProjectConfig, sample_plan: Plan, tmp_path: Path
+) -> None:
+    async with harness(project_config, sample_plan, tmp_path) as h:
+
+        async def three_candidates(
+            step: Step, control: StepControlProtocol
+        ) -> StepExecutionOutcome:
+            # Candidate 0 touches only schemas.py; candidate 1 touches schemas+service with secret;
+            # candidate 2 touches all step writes and triggers max_attempts_reached.
+            h.world.files["src/orders_api/schemas.py"] = "CANDIDATE_0\n"
+            await control.verify("attempt 0")
+            h.world.files["src/orders_api/service.py"] = (
+                "CANDIDATE_1 api_key=sk-abcdefghijklmnopqrstuv\n"
+            )
+            await control.verify("attempt 1")
+            h.world.files["src/orders_api/repository.py"] = "CANDIDATE_2\n"
+            result = await control.verify("attempt 2")
+            return StepExecutionOutcome(summary=result.summary, pause_reason=result.pause_reason)
+
+        h.runner.custom = three_candidates
+        run_id = await h.start()
+        assert await h.settle(run_id) == RunState.PAUSED
+
+        default_view = await h.coord.inspect_run(InspectRunRequest(run_id=run_id))
+        assert default_view.attempt_index is None
+        assert "CANDIDATE_2" in default_view.diff
+        assert len(default_view.attempts) == 3
+        assert [d.attempt_index for d in default_view.attempt_diffs] == [0, 1, 2]
+        assert default_view.attempt_diffs[0].changed_paths == ("src/orders_api/schemas.py",)
+        assert default_view.attempt_diffs[1].changed_paths == (
+            "src/orders_api/schemas.py",
+            "src/orders_api/service.py",
+        )
+        assert default_view.attempt_diffs[2].changed_paths == tuple(
+            sorted(w.path for w in sample_plan.steps[0].writes)
+        )
+
+        a0 = await h.coord.inspect_run(InspectRunRequest(run_id=run_id, attempt_index=0))
+        assert a0.attempt_index == 0
+        assert a0.changed_paths == ("src/orders_api/schemas.py",)
+        assert "CANDIDATE_0" in a0.diff and "CANDIDATE_1" not in a0.diff
+
+        a1 = await h.coord.inspect_run(InspectRunRequest(run_id=run_id, attempt_index=1))
+        assert a1.attempt_index == 1
+        assert "CANDIDATE_1" in a1.diff and "CANDIDATE_2" not in a1.diff
+        assert "sk-abc" not in a1.diff and "[redacted]" in a1.diff
+        assert a1.total_pages >= 1 and default_view.attempt_diffs[1].diff_lines == len(
+            a1.diff.splitlines()
+        )
+
+        with pytest.raises(CoordinatorError, match="out of range"):
+            await h.coord.inspect_run(InspectRunRequest(run_id=run_id, attempt_index=3))
+
+
 async def test_step_control_rejects_use_after_close(
     project_config: ProjectConfig, sample_plan: Plan, tmp_path: Path
 ) -> None:
@@ -1069,4 +1166,25 @@ async def test_mcp_tools_start_status_and_reject_invalid_plans(
         assert "Missing permission" in summary and "src/orders_api/adapter.py" in summary
         assert "service.py:12" in summary and "[redacted]" in summary
         assert "private-value" not in summary and "\x1b" not in summary
+
+        # Verify inspect_run supports attempt_index over MCP and rejects out-of-range indices.
+        async def fail_once(step: Step, control: StepControlProtocol) -> StepExecutionOutcome:
+            world.files["src/orders_api/service.py"] = "MCP_ATTEMPT_0\n"
+            await control.verify("try once")
+            return StepExecutionOutcome(summary="stop", pause_reason=PauseReason.AGENT_BLOCKED)
+
+        await client.call_tool("stop_plan", {"run_id": run_id})
+        runner.custom = fail_once
+        started = await client.call_tool("start_plan", {"request_id": "r3", "plan": plan_json})
+        assert started.structured_content is not None
+        run_id = started.structured_content["run_id"]
+        with anyio.fail_after(10):
+            await coord.wait_for_worker(run_id)
+        inspected = await client.call_tool("inspect_run", {"run_id": run_id, "attempt_index": 0})
+        assert not inspected.is_error and inspected.structured_content is not None
+        assert inspected.structured_content["attempt_index"] == 0
+        assert "MCP_ATTEMPT_0" in inspected.structured_content["diff"]
+        assert len(inspected.structured_content["attempt_diffs"]) == 1
+        bad_attempt = await client.call_tool("inspect_run", {"run_id": run_id, "attempt_index": 1})
+        assert bad_attempt.is_error
     storage.close()

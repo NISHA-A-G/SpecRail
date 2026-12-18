@@ -77,6 +77,7 @@ class ProjectConfig(Contract):
 
     def check_plan_paths(self, plan: Plan) -> None:
         """Static authorization only. Recheck actual targets in the private worktree."""
+        errors: list[str] = []
         for step in plan.steps:
             for write in step.writes:
                 path = write.path
@@ -87,14 +88,18 @@ class ProjectConfig(Contract):
                     or Path(path).name
                     in {"conftest.py", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"}
                 ):
-                    raise ValueError(f"Unauthorized source write: {path}")
+                    errors.append(f"{step.id}: Unauthorized source write: {path}")
             for test in step.new_tests:
                 if (
                     not under(test.path, self.protected_test_roots)
                     or under(test.path, self.protected_extra_paths)
                     or Path(test.path).name in {"conftest.py", "__init__.py"}
                 ):
-                    raise ValueError(f"Unauthorized new test: {test.path}")
+                    errors.append(f"{step.id}: Unauthorized new test: {test.path}")
+        if errors:
+            if len(errors) == 1:
+                raise ValueError(errors[0])
+            raise ValueError("Unauthorized plan paths:\n" + "\n".join(errors))
 
 
 class Environment(BaseSettings):

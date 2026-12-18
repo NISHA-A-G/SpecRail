@@ -288,6 +288,13 @@ class RunStatusResult(StartPlanResult):
     available_actions: tuple[str, ...]
 
 
+class AttemptDiff(Contract):
+    attempt_index: int = Field(ge=0)
+    candidate_hash: str
+    changed_paths: tuple[str, ...]
+    diff_lines: int = Field(ge=0)
+
+
 class InspectRunResult(Contract):
     run_id: str
     objective: str
@@ -298,6 +305,15 @@ class InspectRunResult(Contract):
     total_pages: int = Field(ge=1)
     pre_edit_evidence: VerificationReport | None
     attempts: tuple[GateResult, ...]
+    attempt_index: int | None = Field(
+        default=None,
+        ge=0,
+        description="Index into attempts when diff shows a recorded attempt; None for live worktree.",
+    )
+    attempt_diffs: tuple[AttemptDiff, ...] = Field(
+        default=(),
+        description="Per-attempt diff metadata; pass attempt_index to inspect a specific attempt's diff.",
+    )
 
 
 class UpdatePlanResult(StartPlanResult):
@@ -320,6 +336,7 @@ class RunRequest(Contract):
 class InspectRunRequest(RunRequest):
     page: int = Field(default=1, ge=1)
     page_size: int = Field(default=120, ge=1)
+    attempt_index: int | None = Field(default=None, ge=0)
 
 
 class StopPlanRequest(RunRequest):

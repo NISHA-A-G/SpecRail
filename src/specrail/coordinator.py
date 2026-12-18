@@ -35,6 +35,7 @@ from specrail.events import (
 from specrail.protocols import StepRunnerProtocol, VerifierProtocol, WorkspaceProtocol
 from specrail.recovery import RunRecovery
 from specrail.schemas import (
+    AttemptDiff,
     GateResult,
     InspectRunRequest,
     InspectRunResult,
@@ -297,16 +298,44 @@ class Coordinator:
         step = plan.steps[index]
         row = self.storage.step_at(run.run_id, index)
         attempts = self.storage.attempts(run.run_id, step.assignment_hash())
-        diff, changed = "", list(row.changed_paths)
+        attempt_diffs: list[AttemptDiff] = []
+        attempt_texts: list[str] = []
+        for idx, attempt in enumerate(attempts):
+            cleaned = self._clean(_read_text(attempt.diff_file_path))
+            attempt_texts.append(cleaned)
+            attempt_diffs.append(
+                AttemptDiff(
+                    attempt_index=idx,
+                    candidate_hash=attempt.candidate_hash,
+                    changed_paths=tuple(sorted(attempt.changed_paths)),
+                    diff_lines=len(cleaned.splitlines()),
+                )
+            )
+
+        diff_text, changed = "", list(row.changed_paths)
+        shown_attempt: int | None = None
         live = run.state != RunState.SUCCEEDED and run.worktree_ready
-        if live and run.worktree_path.exists() and row.status != "completed":
+        if request.attempt_index is not None:
+            if request.attempt_index >= len(attempts):
+                raise CoordinatorError(
+                    f"attempt_index {request.attempt_index} is out of range "
+                    f"({len(attempts)} attempt(s) recorded)"
+                )
+            shown_attempt = request.attempt_index
+            diff_text = attempt_texts[shown_attempt]
+            changed = list(attempts[shown_attempt].changed_paths)
+        elif live and run.worktree_path.exists() and row.status != "completed":
             allowed = tuple(w.path for w in step.writes)
             _, changed = await self.workspace.compute_candidate_hash(run.worktree_path, allowed)
-            diff = await self.workspace.get_diff(run.worktree_path, run.current_commit)
+            diff_text = self._clean(
+                await self.workspace.get_diff(run.worktree_path, run.current_commit)
+            )
         elif attempts:
-            diff = _read_text(attempts[-1].diff_file_path)
-            changed = list(attempts[-1].changed_paths)
-        lines = self._clean(diff).splitlines()
+            shown_attempt = len(attempts) - 1
+            diff_text = attempt_texts[shown_attempt]
+            changed = list(attempts[shown_attempt].changed_paths)
+
+        lines = diff_text.splitlines()
         total_pages = max(1, math.ceil(len(lines) / request.page_size))
         if request.page > total_pages:
             raise CoordinatorError(f"page {request.page} exceeds total_pages {total_pages}")
@@ -321,6 +350,8 @@ class Coordinator:
             total_pages=total_pages,
             pre_edit_evidence=self._clean_model(row.pre_edit) if row.pre_edit else None,
             attempts=tuple(self._clean_model(a.result) for a in attempts),
+            attempt_index=shown_attempt,
+            attempt_diffs=tuple(attempt_diffs),
         )
 
     async def stop_plan(self, request: StopPlanRequest) -> RunStatusResult:
@@ -715,12 +746,20 @@ class Coordinator:
     async def _check_plan_against_repo(self, plan: Plan, start: int, commit: str) -> None:
         repo = self.config.repo_path
         created: set[str] = set()
+        created_tests: set[str] = set()
+        exists_cache: dict[str, bool] = {}
         problems: list[str] = []
+
+        async def _exists(path: str) -> bool:
+            if path not in exists_cache:
+                exists_cache[path] = await self.inspector.file_exists(repo, commit, path)
+            return exists_cache[path]
+
         for step in plan.steps[start:]:
             for write in step.writes:
                 if write.path in created:
                     continue
-                exists = await self.inspector.file_exists(repo, commit, write.path)
+                exists = await _exists(write.path)
                 if write.operation == WriteOperation.CREATE:
                     created.add(write.path)
                     if exists:
@@ -730,8 +769,18 @@ class Coordinator:
                         f"{step.id}: edit target {write.path} does not exist at {commit[:12]} "
                         "and no earlier step creates it"
                     )
+            for selector in step.existing_tests:
+                test_path = selector.partition("::")[0]
+                if test_path in created_tests:
+                    continue
+                if not await _exists(test_path):
+                    problems.append(
+                        f"{step.id}: existing test module {test_path} (from {selector}) "
+                        f"does not exist at {commit[:12]}"
+                    )
             for test in step.new_tests:
-                if await self.inspector.file_exists(repo, commit, test.path):
+                created_tests.add(test.path)
+                if await _exists(test.path):
                     problems.append(
                         f"{step.id}: new test {test.path} would overwrite a tracked file; "
                         "use a fresh module name"
