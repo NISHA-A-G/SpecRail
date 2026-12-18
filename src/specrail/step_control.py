@@ -120,15 +120,22 @@ class StepControl:
         if result.outcome == "no_change":
             return result
         failed = c.storage.failed_count(run.run_id, self._assignment)
+        max_attempts = c.config.budgets.max_failed_attempts
         if result.outcome == "failed":
             failed += 1
-            if failed >= c.config.budgets.max_failed_attempts:
+            if failed >= max_attempts:
                 result = result.model_copy(
                     update={
                         "pause_reason": PauseReason.MAX_ATTEMPTS_REACHED,
-                        "summary": f"Failed candidate {failed} of "
-                        f"{c.config.budgets.max_failed_attempts}; the run is paused for the "
-                        "planner. " + result.summary,
+                        "summary": f"Failed candidate {failed} of {max_attempts}; "
+                        "the run is paused for the planner. " + result.summary,
+                    }
+                )
+            else:
+                result = result.model_copy(
+                    update={
+                        "summary": f"Failed candidate {failed} of {max_attempts} "
+                        f"({max_attempts - failed} remaining). " + result.summary,
                     }
                 )
         with anyio.CancelScope(shield=True):

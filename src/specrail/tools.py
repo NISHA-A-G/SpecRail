@@ -8,6 +8,7 @@ every time, independently of what the plan or the model claims.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import difflib
 import itertools
@@ -20,6 +21,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from specrail.config import context_limits
 from specrail.events import EventKind, emit_event
 from specrail.permissions import FileAccess
 from specrail.permissions import ToolArgumentError as ToolArgumentError
@@ -37,7 +39,7 @@ from specrail.workspace import (
     atomic_write_bytes,
 )
 
-MAX_READ_LINES = 400
+MAX_READ_LINES = 800
 MAX_READ_CHARS = 48_000
 MAX_DIFF_CHARS = 8_000
 MAX_EXCERPT = 200
@@ -62,7 +64,7 @@ class ReadArgs(BaseModel):
     model_config = _ARGS
     path: RelPath
     start_line: Annotated[int, Field(ge=1)] = 1
-    end_line: Annotated[int, Field(ge=1)] = 200
+    end_line: Annotated[int, Field(ge=1)] | None = None
 
 
 class Replacement(BaseModel):
@@ -235,14 +237,19 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def report_failures(
-    report: VerificationReport | None, mandatory: frozenset[str], limit: int = 6000
+    report: VerificationReport | None,
+    mandatory: frozenset[str],
+    limit: int = 6000,
+    case_limit: int = 1500,
 ) -> str:
     """Compact failure evidence: collection errors, then failing or missing cases."""
     if report is None:
         return ""
     lines: list[str] = []
     for error in report.collect_errors:
-        lines.append(f"COLLECTION ERROR {error.nodeid}:\n{_ANSI.sub('', error.longrepr)[-1500:]}")
+        lines.append(
+            f"COLLECTION ERROR {error.nodeid}:\n{_ANSI.sub('', error.longrepr)[-case_limit:]}"
+        )
     for node in sorted(mandatory - set(report.collected)):
         lines.append(f"NOT COLLECTED {node}")
     for node, case in report.outcomes.items():
@@ -251,20 +258,31 @@ def report_failures(
         for when, phase in case.phases.items():
             if phase.outcome == "passed" and phase.wasxfail is None:
                 continue
-            detail = _ANSI.sub("", phase.longrepr)[-1500:]
+            detail = _ANSI.sub("", phase.longrepr)[-case_limit:]
             label = "XFAIL/XPASS" if phase.wasxfail is not None else phase.outcome.upper()
             lines.append(f"{label} {node} [{when}]\n{detail}".rstrip())
     return _clip("\n\n".join(lines), limit)
 
 
-def describe_gate(result: GateResult) -> str:
+_FAILURE_MARKERS = ("COLLECTION ERROR ", "NOT COLLECTED ", "FAILED ", "SKIPPED ", "XFAIL/XPASS ")
+
+
+def describe_gate(result: GateResult, *, failure_limit: int = 6000, case_limit: int = 1500) -> str:
     head = f"VERIFY {result.outcome.upper()} (stage: {result.stage})\n{result.summary}"
     if result.outcome == "passed":
         return head
-    evidence = report_failures(result.regression, result.mandatory_ids) or report_failures(
-        result.focused, result.mandatory_ids
+    evidence = report_failures(
+        result.regression, result.mandatory_ids, limit=failure_limit, case_limit=case_limit
+    ) or report_failures(
+        result.focused, result.mandatory_ids, limit=failure_limit, case_limit=case_limit
     )
-    return f"{head}\n\n{evidence}".rstrip()
+    if (
+        not evidence
+        or evidence in result.summary
+        or any(marker in result.summary for marker in _FAILURE_MARKERS)
+    ):
+        return head
+    return f"{head}\n\n{evidence}"
 
 
 # ---------------------------------------------------------------- dispatcher
@@ -275,6 +293,7 @@ class ToolDispatcher:
         self.ctx = context
         self.access = FileAccess(context)
         self.root = self.access.root
+        self._limits = context_limits(context.config.inference.context_window)
         self._rg = shutil.which("rg")
 
     async def dispatch(
@@ -450,7 +469,7 @@ class ToolDispatcher:
     ) -> list[str] | None:
         """ripgrep over the base directory, keeping only files the guards allow."""
         assert self._rg is not None
-        cmd = [self._rg, "--json", "--no-config", "--hidden", "--sort", "path"]
+        cmd = [self._rg, "--json", "--no-config", "--hidden", "-g", "!.git", "--sort", "path"]
         cmd += ["--max-filesize", "2M"]
         if not args.is_regex:
             cmd.append("--fixed-strings")
@@ -491,8 +510,13 @@ class ToolDispatcher:
                 )
                 if not is_excluded(f)
             ]
+            listing = f"Directory {args.path} ({len(files)} files):\n" + "\n".join(files[:300])
+            if len(files) > 300:
+                listing += (
+                    f"\n… ({len(files) - 300} more files; pass a subdirectory path to narrow)"
+                )
             return ToolResult(
-                f"Directory {args.path} ({len(files)} files):\n" + "\n".join(files[:300]),
+                listing,
                 meta={"path": args.path, "is_dir": True, "file_count": len(files)},
             )
         rel = target.relative_to(self.root).as_posix()
@@ -505,13 +529,18 @@ class ToolDispatcher:
             raise ToolArgumentError(f"{rel} is a binary file")
         lines = data.decode("utf-8", errors="replace").splitlines()
         start = min(args.start_line, max(len(lines), 1))
-        end = min(max(args.end_line, start), start + MAX_READ_LINES - 1, len(lines))
+        requested_end = (
+            args.end_line
+            if args.end_line is not None
+            else start + self._limits.read_default_lines - 1
+        )
+        end = min(max(requested_end, start), start + self._limits.read_lines - 1, len(lines))
         body: list[str] = []
         size = 0
         for number in range(start, end + 1):
             line = f"L{number}: {lines[number - 1]}"
             size += len(line) + 1
-            if size > MAX_READ_CHARS:
+            if size > self._limits.read_chars:
                 end = number - 1
                 break
             body.append(line)
@@ -565,16 +594,33 @@ class ToolDispatcher:
         removed = sum(
             1 for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")
         )
+        syntax_warning = ""
+        if rel.endswith(".py"):
+            try:
+                ast.parse(new_text, filename=rel)
+            except SyntaxError as exc:
+                syntax_warning = (
+                    f"\nWARNING: {rel} currently has a Python syntax error at line "
+                    f"{exc.lineno or '?'}: {exc.msg}. Fix it before calling verify."
+                )
+            except ValueError as exc:
+                syntax_warning = (
+                    f"\nWARNING: {rel} currently has a Python syntax error: {exc}. "
+                    "Fix it before calling verify."
+                )
+        meta: dict[str, Any] = {
+            "path": rel,
+            "operation": args.operation,
+            "added_lines": added,
+            "removed_lines": removed,
+            "diff": _clip(diff, 3500),
+        }
+        if syntax_warning:
+            meta["syntax_error"] = syntax_warning.strip()
         return ToolResult(
-            f"Updated {rel}.\n{_clip(diff, 3000)}",
+            f"Updated {rel}.{syntax_warning}\n{_clip(diff, self._limits.edit_diff_chars)}",
             edited=True,
-            meta={
-                "path": rel,
-                "operation": args.operation,
-                "added_lines": added,
-                "removed_lines": removed,
-                "diff": _clip(diff, 3500),
-            },
+            meta=meta,
         )
 
     async def _diff(self, args: DiffArgs) -> ToolResult:
@@ -591,8 +637,10 @@ class ToolDispatcher:
                 "No changes relative to the checkpoint.",
                 meta={"path": args.path, "has_changes": False},
             )
-        if len(text) > MAX_DIFF_CHARS:
-            text = text[:MAX_DIFF_CHARS] + "\n…[diff truncated; pass path to see one file]"
+        if len(text) > self._limits.diff_chars:
+            text = (
+                text[: self._limits.diff_chars] + "\n…[diff truncated; pass path to see one file]"
+            )
         return ToolResult(text, meta={"path": args.path, "has_changes": True})
 
     async def _verify(self, args: VerifyArgs) -> ToolResult:
@@ -605,7 +653,15 @@ class ToolDispatcher:
                 gate=result,
                 meta=meta,
             )
-        return ToolResult(describe_gate(result), gate=result, meta=meta)
+        return ToolResult(
+            describe_gate(
+                result,
+                failure_limit=self._limits.failure_report_chars,
+                case_limit=self._limits.failure_case_chars,
+            ),
+            gate=result,
+            meta=meta,
+        )
 
     async def _blocked(self, args: BlockedArgs) -> ToolResult:
         missing = tuple(self.access.clean(p) for p in args.missing_paths)
@@ -622,6 +678,34 @@ class ToolDispatcher:
         )
 
 
+def _line_number(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def _match_lines(text: str, needle: str, *, limit: int = 10) -> list[int]:
+    lines: list[int] = []
+    start = 0
+    while len(lines) < limit:
+        idx = text.find(needle, start)
+        if idx < 0:
+            break
+        lines.append(_line_number(text, idx))
+        start = idx + len(needle)
+    return lines
+
+
+def _nearest_line_hint(text: str, old_str: str) -> str:
+    file_lines = text.splitlines()
+    for raw in old_str.splitlines():
+        anchor = raw.strip()
+        if len(anchor) < 4:
+            continue
+        hits = [number for number, line in enumerate(file_lines, 1) if anchor in line][:5]
+        if hits:
+            return f" Nearest line(s) containing {anchor[:60]!r}: {', '.join(map(str, hits))}."
+    return ""
+
+
 def _apply_replacements(rel: str, text: str, edits: list[Replacement]) -> str:
     """Validate every span against the original text, then apply them together.
 
@@ -636,13 +720,17 @@ def _apply_replacements(rel: str, text: str, edits: list[Replacement]) -> str:
             new_str = new_str.replace("\r\n", "\n").replace("\n", "\r\n")
         count = text.count(old_str)
         if count == 0:
+            hint = _nearest_line_hint(text, old_str)
             raise ToolArgumentError(
-                f"edit {number}: old_str not found in {rel}. Re-read the file; it may have changed "
-                "or whitespace may differ."
+                f"edit {number}: old_str not found in {rel}.{hint} Re-read the file; it may have "
+                "changed or whitespace may differ."
             )
         if count > 1:
+            lines = ", ".join(map(str, _match_lines(text, old_str)))
+            suffix = ", ..." if count > 10 else ""
             raise ToolArgumentError(
-                f"edit {number}: old_str matches {count} places in {rel}; include more context"
+                f"edit {number}: old_str matches {count} places in {rel} (lines {lines}{suffix}); "
+                "include more context"
             )
         start = text.index(old_str)
         spans.append((start, start + len(old_str), new_str))
@@ -665,7 +753,7 @@ def _summarize_args(name: str, args: BaseModel) -> str:
         where = f" in {args.path}" if args.path != "." else ""
         return f'"{args.query[:80]}"{where}'
     if isinstance(args, ReadArgs):
-        return f"{args.path}:{args.start_line}-{args.end_line}"
+        return f"{args.path}:{args.start_line}-{args.end_line or 'auto'}"
     if isinstance(args, EditArgs):
         detail = f", {len(args.edits)} edits" if args.edits else ""
         return f"{args.path} ({args.operation}{detail})"

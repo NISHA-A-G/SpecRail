@@ -58,6 +58,9 @@ class StepRunnerProtocol(Protocol):
         accepted_summary: str,
         pre_edit_report: VerificationReport,
         remaining_budget_s: float,
+        *,
+        prior_attempts: tuple[GateResult, ...] = (),
+        failed_attempts: int = 0,
     ) -> StepExecutionOutcome: ...
 
 

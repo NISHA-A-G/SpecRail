@@ -25,7 +25,7 @@ from specrail.schemas import (
 from specrail.workspace import Workspace, resolve_inside
 
 _REPORTER = Path(__file__).with_name("_harness_reporter.py")
-_TAIL = 6000
+_TAIL = 16000
 # Exit codes that mean the runner, not the candidate's assertions, went wrong.
 _CRASH_CODES = frozenset({2, 3, 137, 139})
 _DOCKER_FAILURE_CODES = frozenset({125, 126, 127})

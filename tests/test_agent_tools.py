@@ -17,18 +17,21 @@ import pytest
 
 from specrail.agent import Agent, Conversation, LocalStepControl, build_brief
 from specrail.cli import QUALIFY_STEP, RECOVERY_TEST
-from specrail.config import ProjectConfig
+from specrail.config import ProjectConfig, context_limits
 from specrail.inference import Completion, InferenceClient, InferenceError, Message, ToolCall
 from specrail.schemas import (
+    CaseResult,
     GateResult,
+    NewTestModule,
     PauseReason,
+    PhaseResult,
     Step,
     UsageEvent,
     VerificationReport,
     WriteOperation,
     WritePermission,
 )
-from specrail.tools import TOOL_SPECS, ToolContext, ToolDispatcher, is_excluded
+from specrail.tools import TOOL_SPECS, ToolContext, ToolDispatcher, describe_gate, is_excluded
 from specrail.verifier import Verifier
 from test_workspace_verifier import (
     MIN_TOTAL_IMPLEMENTATION,
@@ -641,3 +644,281 @@ def test_api_key_is_not_part_of_request_options(tmp_path: Path) -> None:
         cfg.inference, client=cast(openai.AsyncOpenAI, FakeOpenAI([]))
     ).request_options()
     assert "api_key" not in json.dumps(options) and options["max_tokens"] == 4096
+
+
+def test_describe_gate_does_not_duplicate_embedded_failures() -> None:
+    ok = PhaseResult(outcome="passed", duration=0.0)
+    bad = PhaseResult(outcome="failed", duration=0.0, longrepr="assert 1 == 2")
+    focused = VerificationReport(
+        exitstatus=1,
+        collected=("tests/test_a.py::test_x",),
+        collect_errors=(),
+        outcomes={
+            "tests/test_a.py::test_x": CaseResult(phases={"setup": ok, "call": bad, "teardown": ok})
+        },
+    )
+    embedded = GateResult(
+        outcome="failed",
+        stage="focused",
+        summary="1 mandatory case failed\n\nFAILED tests/test_a.py::test_x [call]\nassert 1 == 2",
+        focused=focused,
+        mandatory_ids=frozenset({"tests/test_a.py::test_x"}),
+    )
+    rendered = describe_gate(embedded)
+    assert rendered.count("FAILED tests/test_a.py::test_x") == 1
+
+    short = GateResult(
+        outcome="failed",
+        stage="focused",
+        summary="1 case failed",
+        focused=focused,
+        mandatory_ids=frozenset({"tests/test_a.py::test_x"}),
+    )
+    assert "FAILED tests/test_a.py::test_x [call]" in describe_gate(short)
+
+
+async def test_edit_hints_syntax_warning_and_read_limit(tmp_path: Path) -> None:
+    tools, worktree, _ = await dispatcher_for(tmp_path)
+    target = worktree / "src/orders_api/service.py"
+    # Ambiguous edit prints matching line numbers; missing edit prints nearest line hint.
+    ambiguous = edit_args("src/orders_api/service.py", ("order", "ORDER"))
+    ambig_res = await tools.dispatch("edit", json.dumps(ambiguous))
+    assert ambig_res.error and "lines " in ambig_res.content
+
+    missing = edit_args(
+        "src/orders_api/service.py",
+        (
+            "def list_orders(repository, request):\n"
+            "    items = repository.fetch_page(request.offset, request.page_size)\n"
+            "    WRONG_BODY = 1",
+            "x",
+        ),
+    )
+    miss_res = await tools.dispatch("edit", json.dumps(missing))
+    assert miss_res.error and "Nearest line(s)" in miss_res.content and "17" in miss_res.content
+
+    # Syntax errors keep the edit on disk and warn prominently before verify.
+    bad_syntax = edit_args(
+        "src/orders_api/service.py", ("EXPORT_BATCH_SIZE = 50", "EXPORT_BATCH_SIZE = (")
+    )
+    syn_res = await tools.dispatch("edit", json.dumps(bad_syntax))
+    assert syn_res.edited and not syn_res.error
+    assert "WARNING:" in syn_res.content and "syntax error" in syn_res.content
+    assert "syntax_error" in syn_res.meta
+
+    # Default read handles up to 400 lines in one call.
+    long_lines = "\n".join(f"x_{i} = {i}" for i in range(350)) + "\n"
+    target.write_text(long_lines)
+    read_res = await tools.dispatch("read", json.dumps({"path": "src/orders_api/service.py"}))
+    assert "lines 1-350 of 350" in read_res.content
+
+
+async def test_length_truncation_and_failed_edit_do_not_trigger_verify(tmp_path: Path) -> None:
+    cfg, workspace, worktree, _ = await make_worktree(tmp_path)
+    control = NullControl()
+    script: Script = [
+        # Valid edit first so worktree has uncommitted changes.
+        call(
+            "edit",
+            **edit_args(
+                "src/orders_api/schemas.py", ("page_size: int = 20", "page_size: int = 21")
+            ),
+        ),
+        # Truncated thinking turn (no tool calls, finish_reason="length") must NOT auto-verify.
+        Completion("", [], "length", 100, 4096, 10, True),
+        # Failed edit followed by verify in the same turn must skip verify.
+        calls(
+            ("edit", edit_args("src/orders_api/schemas.py", ("NONEXISTENT_LINE", "x"))),
+            ("verify", {"summary": "premature verify"}),
+        ),
+        # Truncated tool-call JSON gives an explicit hint.
+        Completion(
+            "", [ToolCall("t1", "edit", '{"path": "src/orders_api/')], "length", 100, 50, 10, True
+        ),
+        call("blocked", reason="done testing"),
+    ]
+    client = ScriptedClient(cfg, script)
+    outcome = await Agent(cfg, client=client, workspace=workspace).run_step(
+        "run", "goal", (), control, QUALIFY_STEP, worktree, "", EMPTY_REPORT, 600
+    )
+    assert outcome.pause_reason == PauseReason.AGENT_BLOCKED
+    assert control.verifies == 0
+    # Empty length-truncated assistant message uses "" rather than None.
+    length_msg = next(
+        m for m in client.requests[-1] if m["role"] == "assistant" and not m.get("tool_calls")
+    )
+    assert length_msg["content"] == ""
+    tool_msgs = [m["content"] for m in client.requests[-1] if m["role"] == "tool"]
+    assert any("skipped verify" in m for m in tool_msgs)
+    assert any("truncated the tool call" in m for m in tool_msgs)
+
+
+def test_compaction_preserves_read_headers_and_anchor_stability() -> None:
+    convo = Conversation("system", "brief", context_window=12_000, max_output=2_000)
+    for n in range(10):
+        call_id = f"c{n}"
+        convo.messages.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": "read", "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+        convo.messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": f"src/mod_{n}.py lines 1-200 of 300\n" + ("a = 1\n" * 900),
+            }
+        )
+    convo.observe(Completion("", [], "tool_calls", 9_000, 50, 5, True))
+    before = convo.estimate()
+    assert before > convo.limit
+    assert convo.compact() > 0
+    assert convo._anchor_tokens is not None
+    assert convo.estimate() <= convo.limit
+    compacted_reads = [
+        m["content"]
+        for m in convo.payload()
+        if m["role"] == "tool" and "omitted earlier read" in m["content"]
+    ]
+    assert compacted_reads and "src/mod_0.py lines 1-200 of 300" in compacted_reads[0]
+
+
+async def test_stream_handles_null_usage_and_missing_tool_index(tmp_path: Path) -> None:
+    cfg = make_config(tmp_path)
+    null_usage = SimpleNamespace(
+        choices=[], usage=SimpleNamespace(prompt_tokens=None, completion_tokens=None)
+    )
+    no_idx_1 = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason=None,
+                delta=SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            index=None,
+                            id="c1",
+                            function=SimpleNamespace(name="read", arguments='{"path":'),
+                        )
+                    ],
+                ),
+            )
+        ],
+        usage=None,
+    )
+    no_idx_2 = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                finish_reason="tool_calls",
+                delta=SimpleNamespace(
+                    content=None,
+                    tool_calls=[
+                        SimpleNamespace(
+                            index=None,
+                            id=None,
+                            function=SimpleNamespace(name=None, arguments=' "a.py"}'),
+                        )
+                    ],
+                ),
+            )
+        ],
+        usage=None,
+    )
+    fake = FakeOpenAI([FakeStream([no_idx_1, no_idx_2, null_usage])])
+    client = InferenceClient(cfg.inference, client=cast(openai.AsyncOpenAI, fake))
+    result = await client.complete([{"role": "user", "content": "hi"}], TOOL_SPECS)
+    assert not result.usage_reported and result.completion_tokens > 0
+    assert [(c.id, c.name, c.arguments) for c in result.tool_calls] == [
+        ("c1", "read", '{"path": "a.py"}')
+    ]
+
+
+async def test_brief_includes_line_counts_and_resume_wip_context(tmp_path: Path) -> None:
+    cfg, workspace, worktree, _ = await make_worktree(tmp_path)
+    # Simulate WIP edit containing an ANSI/token sequence plus one prior failed attempt.
+    service = worktree / "src/orders_api/service.py"
+    original = service.read_text()
+    service.write_text(original + "\n# WIP api_key=sk-abcdefghijklmnopqrstuv\n")
+    prior = (
+        GateResult(
+            outcome="failed",
+            stage="focused",
+            summary="Failed candidate 1 of 3 (2 remaining). assertion failed in export",
+        ),
+    )
+    client = ScriptedClient(cfg, [call("blocked", reason="inspected resume context")])
+    outcome = await Agent(cfg, client=client, workspace=workspace).run_step(
+        "run",
+        "goal",
+        (),
+        NullControl(),
+        QUALIFY_STEP,
+        worktree,
+        "",
+        EMPTY_REPORT,
+        600,
+        prior_attempts=prior,
+        failed_attempts=1,
+    )
+    assert outcome.pause_reason == PauseReason.AGENT_BLOCKED
+    brief = client.requests[0][1]["content"]
+    expected_lines = len(service.read_text().splitlines())
+    assert f"src/orders_api/service.py (edit, {expected_lines} lines)" in brief
+    assert "Failed attempts used: 1 of 3 (2 remaining)." in brief
+    assert "Failed attempt 1" in brief and "assertion failed in export" in brief
+    assert "Uncommitted worktree changes" in brief
+    assert "src/orders_api/service.py" in brief and "sk-abc" not in brief and "[redacted]" in brief
+
+
+async def test_192k_context_scales_reads_diffs_and_brief(tmp_path: Path) -> None:
+    cfg, workspace, worktree, base = await make_worktree(tmp_path)
+    cfg_192k = cfg.model_copy(
+        update={
+            "inference": cfg.inference.model_copy(
+                update={"context_window": 196_608, "max_output_tokens": 32_768}
+            )
+        }
+    )
+    # 750-line file fits in a single default read call at 192K (read_default_lines=800).
+    service = worktree / "src/orders_api/service.py"
+    service.write_text(
+        "\n".join(f"line_{i} = {i}  # padding text for diff" for i in range(750)) + "\n"
+    )
+
+    tools = ToolDispatcher(
+        ToolContext(cfg_192k, workspace, worktree, QUALIFY_STEP, base, NullControl())
+    )
+    read_res = await tools.dispatch("read", json.dumps({"path": "src/orders_api/service.py"}))
+    assert "lines 1-750 of 750" in read_res.content
+
+    # >8KB diff is not truncated at 192K (diff_chars=48_000).
+    diff_res = await tools.dispatch("diff", json.dumps({"path": "src/orders_api/service.py"}))
+    assert len(diff_res.content) > 8_000 and "diff truncated" not in diff_res.content
+
+    # >4KB new test module is inlined in brief at 192K (inline_test_chars=24_576).
+    big_test = NewTestModule(
+        path="tests/test_big_inline.py",
+        content="def test_big():\n    x = '" + ("a" * 5_000) + "'\n    assert len(x) == 5000\n",
+    )
+    big_step = QUALIFY_STEP.model_copy(update={"new_tests": (big_test,)})
+    brief = build_brief(
+        "goal",
+        (),
+        big_step,
+        worktree,
+        "",
+        EMPTY_REPORT,
+        limits=context_limits(cfg_192k.inference.context_window),
+    )
+    assert "a" * 5_000 in brief and "read the file" not in brief
+
+    convo = Conversation("sys", brief, context_window=196_608, max_output=32_768)
+    assert convo.limit == 196_608 - 32_768 - 2048

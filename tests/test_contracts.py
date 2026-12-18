@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from conftest import render_config
-from specrail.config import ProjectConfig, load_config
+from specrail.config import Budgets, ProjectConfig, context_limits, load_config
 from specrail.schemas import (
     ALLOWED_TRANSITIONS,
     GateResult,
@@ -137,6 +137,34 @@ def test_bad_config(config_file: Path, old: str, new: str) -> None:
     config_file.write_text(config_file.read_text().replace(old, new))
     with pytest.raises(ValidationError):
         load_config(config_file)
+
+
+def test_context_limits_and_192k_budgets(config_file: Path) -> None:
+    text = (
+        config_file.read_text()
+        .replace("context_window = 32768", "context_window = 196608")
+        .replace("max_output_tokens = 4096", "max_output_tokens = 32768")
+        .replace("max_failed_attempts = 3", "max_failed_attempts = 5")
+    )
+    config_file.write_text(text)
+    cfg = load_config(config_file)
+    assert cfg.inference.context_window == 196608
+    assert cfg.inference.max_output_tokens == 32768
+    assert cfg.budgets.max_failed_attempts == 5
+
+    with pytest.raises(ValidationError):
+        Budgets(max_failed_attempts=11)
+
+    low = context_limits(32_768)
+    high = context_limits(196_608)
+    assert (low.read_default_lines, low.read_lines, low.diff_chars) == (400, 800, 8000)
+    assert (high.read_default_lines, high.read_lines, high.read_chars) == (800, 1600, 128_000)
+    assert (high.diff_chars, high.failure_report_chars, high.failure_case_chars) == (
+        48_000,
+        36_000,
+        6_000,
+    )
+    assert (high.inline_test_chars, high.pinned_recent_groups) == (24_576, 6)
 
 
 @pytest.mark.parametrize("phase", ["setup", "call", "teardown"])

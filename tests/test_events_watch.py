@@ -462,6 +462,9 @@ class _CoordRunner:
         accepted_summary: str,
         pre_edit_report: VerificationReport,
         remaining_budget_s: float,
+        *,
+        prior_attempts: tuple[GateResult, ...] = (),
+        failed_attempts: int = 0,
     ) -> StepExecutionOutcome:
         self.world.files["src/demo_app/math_ops.py"] = (
             "def add(a, b): return a + b\ndef mul(): pass\n"

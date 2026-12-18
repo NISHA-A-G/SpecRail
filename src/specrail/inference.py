@@ -52,7 +52,8 @@ class Completion:
 
     def assistant_message(self) -> Message:
         """The message to append to the conversation. Reasoning text is never carried."""
-        message: Message = {"role": "assistant", "content": self.content or None}
+        content: str | None = self.content or (None if self.tool_calls else "")
+        message: Message = {"role": "assistant", "content": content}
         if self.tool_calls:
             message["tool_calls"] = [
                 {
@@ -173,7 +174,10 @@ class InferenceClient:
         usage_reported = False
         async for chunk in stream:
             usage = getattr(chunk, "usage", None)
-            if usage is not None:
+            if usage is not None and (
+                getattr(usage, "prompt_tokens", None) is not None
+                or getattr(usage, "completion_tokens", None) is not None
+            ):
                 prompt_tokens = int(usage.prompt_tokens or 0)
                 completion_tokens = int(usage.completion_tokens or 0)
                 usage_reported = True
@@ -186,7 +190,15 @@ class InferenceClient:
                 if delta.content:
                     content.append(delta.content)
                 for call in delta.tool_calls or ():
-                    slot = partial.setdefault(call.index, _PartialCall())
+                    call_index = call.index
+                    if call_index is None:
+                        has_header = bool(call.id or (call.function and call.function.name))
+                        call_index = (
+                            (max(partial) + 1 if partial else 0)
+                            if has_header
+                            else (max(partial) if partial else 0)
+                        )
+                    slot = partial.setdefault(call_index, _PartialCall())
                     if call.id:
                         slot.id = call.id
                     if call.function is not None:

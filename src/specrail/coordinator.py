@@ -607,11 +607,16 @@ class Coordinator:
 
             control = StepControl(self, run, step, index, row.protected_hashes, event_sink=sink)
             allowed = tuple(w.path for w in step.writes)
+            assignment = step.assignment_hash()
             digest, _ = await self.workspace.compute_candidate_hash(wt, allowed)
-            cached = self.storage.find_attempt(run.run_id, step.assignment_hash(), digest)
+            cached = self.storage.find_attempt(run.run_id, assignment, digest)
             if cached is not None and cached.result.outcome == "passed":
                 return await self._commit(run, step, index, cached)
 
+            prior_attempts = tuple(
+                self._clean_model(a.result) for a in self.storage.attempts(run.run_id, assignment)
+            )
+            failed_count = self.storage.failed_count(run.run_id, assignment)
             remaining = self._remaining(row.active_elapsed_s, row.budget_extension_s)
             sink.emit(
                 EventKind.PHASE_CHANGED,
@@ -620,7 +625,7 @@ class Coordinator:
                 step_index=index,
                 total_steps=len(plan.steps),
                 objective=step.objective,
-                failed_attempts=row.failed_attempts,
+                failed_attempts=failed_count,
                 max_attempts=self._max_failed,
                 remaining_s=round(remaining, 1),
             )
@@ -638,6 +643,8 @@ class Coordinator:
                         accepted_summary=self._accepted_summary(run.run_id, plan),
                         pre_edit_report=row.pre_edit,
                         remaining_budget_s=remaining,
+                        prior_attempts=prior_attempts,
+                        failed_attempts=failed_count,
                     )
             finally:
                 control.closed = True

@@ -1,6 +1,7 @@
 """Load trusted project settings separately from all planner input."""
 
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Self
 
@@ -53,9 +54,47 @@ class InferenceConfig(Contract):
 
 
 class Budgets(Contract):
-    max_failed_attempts: int = Field(default=3, ge=1, le=3)
+    max_failed_attempts: int = Field(default=3, ge=1, le=10)
     step_active_budget_s: Positive = 900
     max_tool_turns_without_edit: Positive = 25
+
+
+@dataclass(frozen=True, slots=True)
+class ContextLimits:
+    """Prompt, tool, and failure-evidence budgets scaled cleanly from ``context_window``."""
+
+    inline_test_chars: int
+    pre_edit_failure_chars: int
+    failure_report_chars: int
+    failure_case_chars: int
+    diff_chars: int
+    edit_diff_chars: int
+    wip_diff_chars: int
+    prior_attempt_chars: int
+    read_default_lines: int
+    read_lines: int
+    read_chars: int
+    pinned_recent_groups: int
+    verify_compact_chars: int
+
+
+def context_limits(context_window: int) -> ContextLimits:
+    scale = max(1, min(6, context_window // 32_768))
+    return ContextLimits(
+        inline_test_chars=4_096 * scale,
+        pre_edit_failure_chars=3_000 * scale,
+        failure_report_chars=6_000 * scale,
+        failure_case_chars=min(6_000, 1_500 * scale),
+        diff_chars=8_000 * scale,
+        edit_diff_chars=min(12_000, 3_000 * scale),
+        wip_diff_chars=4_000 * scale,
+        prior_attempt_chars=1_500 * scale,
+        read_default_lines=min(800, 400 + (scale - 1) * 80),
+        read_lines=min(1_600, 800 + (scale - 1) * 160),
+        read_chars=min(128_000, 48_000 + (scale - 1) * 16_000),
+        pinned_recent_groups=min(6, 2 + (scale - 1)),
+        verify_compact_chars=min(24_000, 4_000 * scale),
+    )
 
 
 class ProjectConfig(Contract):

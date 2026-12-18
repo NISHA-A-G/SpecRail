@@ -13,7 +13,7 @@ import sys
 from typing import Any
 
 SENTINEL = "__SPECRAIL_PYTEST_REPORT__:"
-_TEXT_LIMIT = 4000
+_TEXT_LIMIT = 8000
 
 
 def _text(report: Any) -> str:

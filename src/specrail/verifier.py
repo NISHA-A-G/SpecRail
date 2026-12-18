@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
-from specrail.config import ProjectConfig
+from specrail.config import ProjectConfig, context_limits
 from specrail.docker_runner import DockerRunner as DockerRunner
 from specrail.docker_runner import InfrastructureError as InfrastructureError
 from specrail.docker_runner import PytestRunner as PytestRunner
@@ -50,6 +50,7 @@ class Verifier:
         workspace: Workspace | None = None,
     ) -> None:
         self.config = config
+        self._limits = context_limits(config.inference.context_window)
         self.runner: PytestRunner = runner or DockerRunner(config.docker)
         self.workspace = workspace or Workspace(config)
 
@@ -166,7 +167,13 @@ class Verifier:
                     duration_s=time.monotonic() - t0,
                 ),
             )
-            failure = self._focused_failure(focused, step, mandatory)
+            failure = self._focused_failure(
+                focused,
+                step,
+                mandatory,
+                limit=self._limits.failure_report_chars,
+                case_limit=self._limits.failure_case_chars,
+            )
             if failure:
                 emit_event(
                     EventKind.VERIFY_STAGE,
@@ -217,7 +224,12 @@ class Verifier:
         finally:
             shutil.rmtree(snapshot, ignore_errors=True)
         failure = self._regression_failure(
-            regression, mandatory, baseline_passed, accepted_mandatory
+            regression,
+            mandatory,
+            baseline_passed,
+            accepted_mandatory,
+            limit=self._limits.failure_report_chars,
+            case_limit=self._limits.failure_case_chars,
         )
         if failure:
             emit_event(
@@ -329,7 +341,14 @@ class Verifier:
         return None, sources
 
     @staticmethod
-    def _focused_failure(report: VerificationReport, step: Step, mandatory: frozenset[str]) -> str:
+    def _focused_failure(
+        report: VerificationReport,
+        step: Step,
+        mandatory: frozenset[str],
+        *,
+        limit: int = 6000,
+        case_limit: int = 1500,
+    ) -> str:
         problems: list[str] = []
         if report.collect_errors:
             problems.append(f"{len(report.collect_errors)} collection error(s)")
@@ -345,7 +364,11 @@ class Verifier:
             problems.append(f"pytest exited with status {report.exitstatus}")
         if not problems:
             return ""
-        return "; ".join(problems) + "\n\n" + report_failures(report, mandatory)
+        return (
+            "; ".join(problems)
+            + "\n\n"
+            + report_failures(report, mandatory, limit=limit, case_limit=case_limit)
+        )
 
     @staticmethod
     def _regression_failure(
@@ -353,6 +376,9 @@ class Verifier:
         mandatory: frozenset[str],
         baseline_passed: frozenset[str],
         accepted_mandatory: frozenset[str],
+        *,
+        limit: int = 6000,
+        case_limit: int = 1500,
     ) -> str:
         required = mandatory | baseline_passed | accepted_mandatory
         broken = sorted(required - report.passed_ids)
@@ -367,7 +393,11 @@ class Verifier:
             problems.append(f"full suite exited with status {report.exitstatus}")
         if not problems:
             return ""
-        return "; ".join(problems) + "\n\n" + report_failures(report, frozenset(broken))
+        return (
+            "; ".join(problems)
+            + "\n\n"
+            + report_failures(report, frozenset(broken), limit=limit, case_limit=case_limit)
+        )
 
     async def _control(
         self,

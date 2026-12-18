@@ -259,6 +259,9 @@ class ScriptedRunner:
         accepted_summary: str,
         pre_edit_report: VerificationReport,
         remaining_budget_s: float,
+        *,
+        prior_attempts: tuple[GateResult, ...] = (),
+        failed_attempts: int = 0,
     ) -> StepExecutionOutcome:
         self.calls.append(
             {
@@ -268,6 +271,8 @@ class ScriptedRunner:
                 "accepted_summary": accepted_summary,
                 "files": sorted(self.world.files),
                 "budget": remaining_budget_s,
+                "prior_attempts": prior_attempts,
+                "failed_attempts": failed_attempts,
             }
         )
         await control.record_usage(
@@ -946,6 +951,40 @@ async def test_worker_exception_pauses_and_preserves_work(
         assert h.world.files["src/orders_api/service.py"] == "WIP\n"
 
 
+async def test_resume_passes_prior_attempts_and_failed_count(
+    project_config: ProjectConfig, sample_plan: Plan, tmp_path: Path
+) -> None:
+    async with harness(project_config, sample_plan, tmp_path) as h:
+        resumed_call = 0
+
+        async def fail_then_block(
+            step: Step, control: StepControlProtocol
+        ) -> StepExecutionOutcome | None:
+            nonlocal resumed_call
+            resumed_call += 1
+            if resumed_call == 1:
+                h.world.files["src/orders_api/service.py"] = "BAD_WIP sk-abcdefghijklmnopqrstuv\n"
+                await control.verify("attempt 1")
+                return StepExecutionOutcome(
+                    summary="interrupted after attempt 1",
+                    pause_reason=PauseReason.INFRA_UNAVAILABLE,
+                )
+            return None
+
+        h.runner.custom = fail_then_block
+        run_id = await h.start()
+        assert await h.settle(run_id) == RunState.PAUSED
+        assert h.coord.get_status(run_id).failed_attempts == 1
+
+        await h.coord.resume_plan(ResumePlanRequest(run_id=run_id, expected_revision=1))
+        assert await h.settle(run_id) == RunState.SUCCEEDED
+        resumed = h.runner.calls[1]
+        assert resumed["step"].id == "listing"
+        assert resumed["failed_attempts"] == 1
+        assert len(resumed["prior_attempts"]) == 1
+        assert resumed["prior_attempts"][0].outcome == "failed"
+
+
 async def test_inspect_run_redacts_credentials_without_corrupting_evidence(
     project_config: ProjectConfig, sample_plan: Plan, tmp_path: Path
 ) -> None:
@@ -1022,6 +1061,9 @@ async def test_inspect_run_retrieves_per_attempt_diffs_and_metadata(
         assert default_view.attempt_index is None
         assert "CANDIDATE_2" in default_view.diff
         assert len(default_view.attempts) == 3
+        assert "1 of 3 (2 remaining)" in default_view.attempts[0].summary
+        assert "2 of 3 (1 remaining)" in default_view.attempts[1].summary
+        assert "3 of 3; the run is paused" in default_view.attempts[2].summary
         assert [d.attempt_index for d in default_view.attempt_diffs] == [0, 1, 2]
         assert default_view.attempt_diffs[0].changed_paths == ("src/orders_api/schemas.py",)
         assert default_view.attempt_diffs[1].changed_paths == (

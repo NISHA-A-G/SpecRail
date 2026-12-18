@@ -688,6 +688,10 @@ class EventRenderer:
             msg = "Model replied without tool calls and no files changed; prompting to use tools"
         elif notice == "prose_auto_verify":
             msg = "Model replied without tool calls; running automatic verify"
+        elif notice == "output_truncated":
+            msg = "Model hit output token limit before tool call; requesting concise tool call"
+        elif notice == "verify_skipped":
+            msg = "Skipped verify after failed or broken edit in the same turn"
         elif notice == "idle_warning":
             turns = _as_int(d.get("idle_turns"))
             msg = f"{turns} turns without edits; warned model to edit, verify, or report blocked"
