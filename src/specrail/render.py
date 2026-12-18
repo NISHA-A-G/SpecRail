@@ -490,6 +490,17 @@ class EventRenderer:
             )
         elif stage == "regression" and status == "started":
             self.write_line(f"{pad}{self.style.dim('stage 3/4')}  running full regression suite…")
+        elif stage == "checks":
+            if status == "started":
+                commands = _as_str_list(d.get("commands"))
+                self.write_line(
+                    f"{pad}{self.style.dim('checks')}     running {len(commands)} project check(s)…"
+                )
+            elif status == "passed":
+                self.write_line(f"{pad}{self.style.green('checks')}     project checks OK")
+            else:
+                summary = _as_str(d.get("summary")).splitlines()[0] if d.get("summary") else status
+                self.write_line(f"{pad}{self.style.red('checks')}     {status.upper()}: {summary}")
         elif stage == "control":
             if status == "started":
                 reason = _as_str(d.get("reason"))

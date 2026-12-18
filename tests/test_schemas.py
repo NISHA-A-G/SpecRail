@@ -112,6 +112,8 @@ def test_gate_result_requires_evidence_for_pass_and_pause_for_infra() -> None:
         GateResult(outcome="infra_error", stage="timeout", summary="docker down")
     no_change = GateResult(outcome="no_change", stage="scope", summary="nothing")
     assert GateResult.model_validate_json(no_change.model_dump_json()) == no_change
+    checks_fail = GateResult(outcome="failed", stage="checks", summary="Check failed")
+    assert GateResult.model_validate_json(checks_fail.model_dump_json()) == checks_fail
 
 
 def test_status_result_serializes_for_structured_output() -> None:

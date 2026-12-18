@@ -180,6 +180,7 @@ class FakeVerifier:
     def __init__(self, world: FakeWorld) -> None:
         self.world = world
         self.baseline = report(BASELINE_IDS)
+        self.checks_failure: str | None = None
         self.pre_edit_errors: tuple[CollectionError, ...] = ()
         self.gate_calls: list[dict[str, Any]] = []
         self.gate_override: Callable[[Step], GateResult] | None = None
@@ -187,6 +188,9 @@ class FakeVerifier:
 
     async def run_baseline(self, worktree: Path) -> VerificationReport:
         return self.baseline
+
+    async def run_checks(self, worktree: Path) -> str | None:
+        return self.checks_failure
 
     async def run_pre_edit(self, worktree: Path, step: Step) -> VerificationReport:
         modules = {t.path for t in step.new_tests}
@@ -795,6 +799,26 @@ async def test_baseline_and_pre_edit_failures_pause_before_inference(
         run_id = await h.start()
         assert await h.settle(run_id) == RunState.SUCCEEDED
         assert h.runner.calls[0]["step"].id == "listing"
+
+
+async def test_baseline_check_commands_pause_before_inference(
+    project_config: ProjectConfig, sample_plan: Plan, tmp_path: Path
+) -> None:
+    cfg = project_config.model_copy(
+        update={
+            "docker": project_config.docker.model_copy(
+                update={"check_commands": (("ruff", "check", "."),)}
+            )
+        }
+    )
+    async with harness(cfg, sample_plan, tmp_path) as h:
+        h.verifier.checks_failure = "Check `ruff check .` failed (exit 1):\nsrc/a.py:1:1 UP017"
+        run_id = await h.start()
+        assert await h.settle(run_id) == RunState.PAUSED
+        status = h.coord.get_status(run_id)
+        assert status.pause_reason == PauseReason.BASELINE_FAILED
+        assert status.pause_summary and "UP017" in status.pause_summary
+        assert h.runner.calls == []
 
 
 async def test_status_during_run_and_stop_cancels_cleanly(

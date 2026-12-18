@@ -109,8 +109,14 @@ class FileAccess:
         rel = rel.strip()
         if rel.startswith("./"):
             rel = rel[2:]
+        stripped = rel.rstrip("/")
+        if rel.startswith("/") or ".." in stripped.split("/"):
+            raise ToolArgumentError(
+                f"{rel!r} is outside the repository worktree; search, read, diff and edit only "
+                "accept relative paths inside the repo (external/site-packages files are inaccessible)"
+            )
         try:
-            return relative_path(rel.rstrip("/"))
+            return relative_path(stripped)
         except ValueError as exc:
             raise ToolArgumentError(str(exc)) from None
 

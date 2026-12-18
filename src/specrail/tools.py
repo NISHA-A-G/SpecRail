@@ -595,6 +595,7 @@ class ToolDispatcher:
             1 for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")
         )
         syntax_warning = ""
+        newline_note = ""
         if rel.endswith(".py"):
             try:
                 ast.parse(new_text, filename=rel)
@@ -608,6 +609,8 @@ class ToolDispatcher:
                     f"\nWARNING: {rel} currently has a Python syntax error: {exc}. "
                     "Fix it before calling verify."
                 )
+            if new_text and not new_text.endswith("\n"):
+                newline_note = f"\nNote: {rel} does not end with a trailing newline."
         meta: dict[str, Any] = {
             "path": rel,
             "operation": args.operation,
@@ -618,7 +621,7 @@ class ToolDispatcher:
         if syntax_warning:
             meta["syntax_error"] = syntax_warning.strip()
         return ToolResult(
-            f"Updated {rel}.{syntax_warning}\n{_clip(diff, self._limits.edit_diff_chars)}",
+            f"Updated {rel}.{syntax_warning}{newline_note}\n{_clip(diff, self._limits.edit_diff_chars)}",
             edited=True,
             meta=meta,
         )

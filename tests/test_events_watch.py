@@ -760,6 +760,29 @@ def test_renderer_formats_failed_tests_and_raw_mode() -> None:
     assert "AssertionError: 1 != 2" in text
     assert "traceback line 1" in text
 
+    checks_buf = io.StringIO()
+    checks_renderer = EventRenderer(checks_buf, color=False)
+    check_events: tuple[dict[str, Any], ...] = (
+        {"stage": "checks", "status": "started", "commands": ["ruff check ."]},
+        {"stage": "checks", "status": "passed", "commands": 1},
+        {"stage": "checks", "status": "failed", "summary": "Check `ruff check .` failed"},
+    )
+    for seq, data in enumerate(check_events, start=1):
+        checks_renderer.render(
+            RunEvent(
+                ts="2026-12-16T10:00:00.000+00:00",
+                seq=seq,
+                run_id="r1",
+                step_id="s1",
+                kind=EventKind.VERIFY_STAGE,
+                data=data,
+            )
+        )
+    rendered_checks = checks_buf.getvalue()
+    assert "running 1 project check(s)" in rendered_checks
+    assert "project checks OK" in rendered_checks
+    assert "FAILED: Check `ruff check .` failed" in rendered_checks
+
 
 def test_event_sinks_share_sequence_and_redaction(tmp_path: Path) -> None:
     from specrail.events import CallbackEventSink

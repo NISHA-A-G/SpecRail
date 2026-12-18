@@ -11,7 +11,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from specrail.paths import relative_path, under
 from specrail.schemas import Contract, Plan
 
+
+def _check_command(argv: tuple[str, ...]) -> tuple[str, ...]:
+    if not argv or any(not arg or "\0" in arg for arg in argv):
+        raise ValueError("Each check command requires non-empty arguments without NUL bytes")
+    return argv
+
+
 RelativePath = Annotated[str, AfterValidator(relative_path)]
+CheckCommand = Annotated[tuple[str, ...], AfterValidator(_check_command)]
 Positive = Annotated[int, Field(gt=0)]
 Size = Annotated[str, Field(pattern=r"^[1-9][0-9]*[kKmMgG]?$")]
 
@@ -27,6 +35,7 @@ class DockerConfig(Contract):
     pids_limit: Positive = 256
     tmpfs_size: Size = "256m"
     test_timeout_s: Positive = 120
+    check_commands: tuple[CheckCommand, ...] = ()
 
     @field_validator("workdir")
     @classmethod
@@ -162,8 +171,13 @@ def load_config(path: Path | None = None) -> ProjectConfig:
         if isinstance(data.get(field), list):
             data[field] = tuple(data[field])
     docker = data.get("docker")
-    if isinstance(docker, dict) and isinstance(docker.get("python_import_paths"), list):
-        docker["python_import_paths"] = tuple(docker["python_import_paths"])
+    if isinstance(docker, dict):
+        if isinstance(docker.get("python_import_paths"), list):
+            docker["python_import_paths"] = tuple(docker["python_import_paths"])
+        if isinstance(docker.get("check_commands"), list):
+            docker["check_commands"] = tuple(
+                tuple(cmd) if isinstance(cmd, list) else cmd for cmd in docker["check_commands"]
+            )
     if isinstance(data.get("inference"), dict) and env.inference__api_key is not None:
         data["inference"]["api_key"] = env.inference__api_key
     config = ProjectConfig.model_validate(data)

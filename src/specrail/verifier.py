@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import ast
+import shlex
 import shutil
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
 from specrail.config import ProjectConfig, context_limits
+from specrail.docker_runner import CheckRunner as CheckRunner
 from specrail.docker_runner import DockerRunner as DockerRunner
 from specrail.docker_runner import InfrastructureError as InfrastructureError
 from specrail.docker_runner import PytestRunner as PytestRunner
@@ -25,10 +27,10 @@ from specrail.schemas import (
     Step,
     VerificationReport,
 )
-from specrail.tools import report_failures
+from specrail.tools import _clip, report_failures
 from specrail.workspace import Workspace, resolve_inside, sha256_file
 
-Stage = Literal["scope", "syntax", "focused", "regression", "timeout", "complete"]
+Stage = Literal["scope", "syntax", "focused", "regression", "checks", "timeout", "complete"]
 
 
 def focused_selectors(step: Step) -> list[str]:
@@ -79,6 +81,20 @@ class Verifier:
     async def run_pre_edit(self, worktree: Path, step: Step) -> VerificationReport:
         """Selected checks on the checkpoint with this step's tests materialized."""
         return (await self._run(worktree, focused_selectors(step))).as_report()
+
+    async def run_checks(self, worktree: Path) -> str | None:
+        """Run configured docker.check_commands on ``worktree``; return failure summary or None."""
+        commands = self.config.docker.check_commands
+        if not commands:
+            return None
+        snapshot = await snapshot_worktree(self.workspace, worktree)
+        try:
+            failure, crashed = await self._run_check_commands(
+                snapshot, worktree, step=None, last_checkpoint_commit=None
+            )
+            return crashed.summary if crashed is not None else failure
+        finally:
+            shutil.rmtree(snapshot, ignore_errors=True)
 
     async def run_gate(
         self,
@@ -221,37 +237,81 @@ class Verifier:
                     duration_s=time.monotonic() - t1,
                 ),
             )
-        finally:
-            shutil.rmtree(snapshot, ignore_errors=True)
-        failure = self._regression_failure(
-            regression,
-            mandatory,
-            baseline_passed,
-            accepted_mandatory,
-            limit=self._limits.failure_report_chars,
-            case_limit=self._limits.failure_case_chars,
-        )
-        if failure:
+            failure = self._regression_failure(
+                regression,
+                mandatory,
+                baseline_passed,
+                accepted_mandatory,
+                limit=self._limits.failure_report_chars,
+                case_limit=self._limits.failure_case_chars,
+            )
+            if failure:
+                emit_event(
+                    EventKind.VERIFY_STAGE,
+                    stage="regression",
+                    status="failed",
+                    summary=failure.splitlines()[0],
+                )
+                return GateResult(
+                    outcome="failed",
+                    stage="regression",
+                    summary=failure,
+                    focused=focused,
+                    regression=regression,
+                    mandatory_ids=mandatory,
+                )
             emit_event(
                 EventKind.VERIFY_STAGE,
                 stage="regression",
-                status="failed",
-                summary=failure.splitlines()[0],
+                status="passed",
+                passed=len(regression.passed_ids),
             )
-            return GateResult(
-                outcome="failed",
-                stage="regression",
-                summary=failure,
-                focused=focused,
-                regression=regression,
-                mandatory_ids=mandatory,
-            )
-        emit_event(
-            EventKind.VERIFY_STAGE,
-            stage="regression",
-            status="passed",
-            passed=len(regression.passed_ids),
-        )
+
+            # Stage 4: optional trusted project quality checks on the identical snapshot.
+            if self.config.docker.check_commands:
+                emit_event(
+                    EventKind.VERIFY_STAGE,
+                    stage="checks",
+                    status="started",
+                    commands=[shlex.join(cmd) for cmd in self.config.docker.check_commands],
+                )
+                check_failure, control_gate = await self._run_check_commands(
+                    snapshot,
+                    worktree,
+                    step=step,
+                    last_checkpoint_commit=last_checkpoint_commit,
+                )
+                if control_gate is not None:
+                    emit_event(
+                        EventKind.VERIFY_STAGE,
+                        stage="control",
+                        status=control_gate.outcome,
+                        summary=control_gate.summary,
+                    )
+                    return control_gate
+                if check_failure:
+                    emit_event(
+                        EventKind.VERIFY_STAGE,
+                        stage="checks",
+                        status="failed",
+                        summary=check_failure.splitlines()[0],
+                    )
+                    return GateResult(
+                        outcome="failed",
+                        stage="checks",
+                        summary=check_failure,
+                        focused=focused,
+                        regression=regression,
+                        mandatory_ids=mandatory,
+                    )
+                emit_event(
+                    EventKind.VERIFY_STAGE,
+                    stage="checks",
+                    status="passed",
+                    commands=len(self.config.docker.check_commands),
+                )
+        finally:
+            shutil.rmtree(snapshot, ignore_errors=True)
 
         # Stage 4 precondition: nothing changed while the tests ran.
         if await self.workspace.snapshot_protected_hashes(worktree) != protected_hashes:
@@ -399,6 +459,60 @@ class Verifier:
             + report_failures(report, frozenset(broken), limit=limit, case_limit=case_limit)
         )
 
+    async def _run_check_commands(
+        self,
+        snapshot: Path,
+        worktree: Path,
+        *,
+        step: Step | None,
+        last_checkpoint_commit: str | None,
+    ) -> tuple[str | None, GateResult | None]:
+        commands = self.config.docker.check_commands
+        if not isinstance(self.runner, CheckRunner):
+            raise InfrastructureError("Configured runner does not support docker.check_commands")
+        failures: list[str] = []
+        for cmd in commands:
+            res = await self.runner.run_check(snapshot, cmd)
+            if res.timed_out:
+                cmd_str = shlex.join(cmd)
+                reason = f"check `{cmd_str}` timed out"
+                if step is None or last_checkpoint_commit is None:
+                    return None, GateResult(
+                        outcome="infra_error",
+                        stage="timeout",
+                        summary=f"baseline {reason}",
+                        pause_reason=PauseReason.INFRA_UNAVAILABLE,
+                    )
+                emit_event(EventKind.VERIFY_STAGE, stage="control", status="started", reason=reason)
+
+                async def _probe(
+                    directory: Path, argv: Sequence[str] = cmd
+                ) -> tuple[bool, int, str]:
+                    assert isinstance(self.runner, CheckRunner)
+                    r = await self.runner.run_check(directory, argv)
+                    return r.timed_out, r.returncode, r.output
+
+                return None, await self._control_exec(
+                    worktree,
+                    step,
+                    snapshot,
+                    last_checkpoint_commit,
+                    "checks",
+                    reason,
+                    _probe,
+                )
+            if res.returncode != 0:
+                cmd_str = shlex.join(cmd)
+                body = (
+                    _clip(res.output, self._limits.failure_case_chars)
+                    if res.output
+                    else "no output"
+                )
+                failures.append(f"Check `{cmd_str}` failed (exit {res.returncode}):\n{body}")
+        if not failures:
+            return None, None
+        return _clip("\n\n".join(failures), self._limits.failure_report_chars), None
+
     async def _control(
         self,
         worktree: Path,
@@ -410,26 +524,46 @@ class Verifier:
         first: RunnerResult,
     ) -> GateResult:
         """Timeout or crash: compare with the checkpoint, then repeat the candidate once."""
+        reason = "timed out" if first.timed_out else f"crashed (exit {first.returncode})"
+
+        async def _probe(directory: Path) -> tuple[bool, int, str]:
+            r = await self.runner.run(directory, nodeids)
+            return r.crashed, r.returncode, r.output_tail
+
+        return await self._control_exec(
+            worktree, step, candidate, checkpoint, stage, reason, _probe
+        )
+
+    async def _control_exec(
+        self,
+        worktree: Path,
+        step: Step,
+        candidate: Path,
+        checkpoint: str,
+        stage: Stage,
+        reason: str,
+        probe: Callable[[Path], Awaitable[tuple[bool, int, str]]],
+    ) -> GateResult:
         tests = {m.path: m.content.encode() for m in step.new_tests}
         control_dir = await snapshot_commit(worktree, checkpoint, tests)
         try:
-            control = await self.runner.run(control_dir, nodeids)
+            c_crashed, _, c_tail = await probe(control_dir)
         finally:
             shutil.rmtree(control_dir, ignore_errors=True)
-        evidence = f"{stage} run {'timed out' if first.timed_out else f'crashed (exit {first.returncode})'}"
-        if control.crashed:
+        evidence = f"{stage} run {reason}"
+        if c_crashed:
             return GateResult(
                 outcome="infra_error",
                 stage="timeout",
-                summary=f"{evidence}; the checkpoint control also failed to complete.\n{control.output_tail[-2000:]}",
+                summary=f"{evidence}; the checkpoint control also failed to complete.\n{c_tail[-2000:]}",
                 pause_reason=PauseReason.INFRA_UNAVAILABLE,
             )
-        repeat = await self.runner.run(candidate, nodeids)
-        if repeat.crashed:
+        r_crashed, _, r_tail = await probe(candidate)
+        if r_crashed:
             return GateResult(
                 outcome="failed",
                 stage="timeout",
-                summary=f"{evidence} reproducibly while the checkpoint completes.\n{repeat.output_tail[-3000:]}",
+                summary=f"{evidence} reproducibly while the checkpoint completes.\n{r_tail[-3000:]}",
             )
         return GateResult(
             outcome="flaky",

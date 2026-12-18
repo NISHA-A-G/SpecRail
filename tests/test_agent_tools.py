@@ -15,7 +15,7 @@ import httpx2
 import openai
 import pytest
 
-from specrail.agent import Agent, Conversation, LocalStepControl, build_brief
+from specrail.agent import SYSTEM_PROMPT, Agent, Conversation, LocalStepControl, build_brief
 from specrail.cli import QUALIFY_STEP, RECOVERY_TEST
 from specrail.config import ProjectConfig, context_limits
 from specrail.inference import Completion, InferenceClient, InferenceError, Message, ToolCall
@@ -922,3 +922,90 @@ async def test_192k_context_scales_reads_diffs_and_brief(tmp_path: Path) -> None
 
     convo = Conversation("sys", brief, context_window=196_608, max_output=32_768)
     assert convo.limit == 196_608 - 32_768 - 2048
+
+
+async def test_external_paths_and_trailing_newline_feedback(tmp_path: Path) -> None:
+    cfg, workspace, worktree, base = await make_worktree(tmp_path)
+    assert "site-packages files are inaccessible" in SYSTEM_PROMPT
+    tools = ToolDispatcher(ToolContext(cfg, workspace, worktree, QUALIFY_STEP, base, NullControl()))
+
+    for bad in (
+        "/usr/local/lib/python3.12/site-packages/pkg.py",
+        "/",
+        "../.venv/pkg.py",
+        "src/orders_api/../../../usr/pkg.py",
+    ):
+        res = await tools.dispatch("read", json.dumps({"path": bad}))
+        assert res.error
+        assert "outside the repository worktree" in res.content
+        assert "inaccessible" in res.content
+
+    search_res = await tools.dispatch("search", json.dumps({"query": "x", "path": "/usr"}))
+    assert search_res.error and "outside the repository worktree" in search_res.content
+
+    # Missing trailing newline produces a non-fatal note; ending with \n omits it.
+    no_nl = await tools.dispatch(
+        "edit",
+        json.dumps(
+            {
+                "path": "src/orders_api/service.py",
+                "operation": "edit",
+                "edits": [
+                    {
+                        "old_str": "        page_number += 1\n",
+                        "new_str": "        page_number += 1",
+                    }
+                ],
+            }
+        ),
+    )
+    assert not no_nl.error
+    assert "does not end with a trailing newline" in no_nl.content
+
+    create_step = QUALIFY_STEP.model_copy(
+        update={
+            "writes": (
+                WritePermission(path="src/orders_api/new_mod.py", operation=WriteOperation.CREATE),
+                WritePermission(path="src/orders_api/empty.py", operation=WriteOperation.CREATE),
+            )
+        }
+    )
+    create_tools = ToolDispatcher(
+        ToolContext(cfg, workspace, worktree, create_step, base, NullControl())
+    )
+    missing_eof = await create_tools.dispatch(
+        "edit",
+        json.dumps(
+            {
+                "path": "src/orders_api/new_mod.py",
+                "operation": "create",
+                "content": "VALUE = 1",
+            }
+        ),
+    )
+    assert not missing_eof.error
+    assert "does not end with a trailing newline" in missing_eof.content
+
+    with_eof = await create_tools.dispatch(
+        "edit",
+        json.dumps(
+            {
+                "path": "src/orders_api/new_mod.py",
+                "operation": "edit",
+                "edits": [{"old_str": "VALUE = 1", "new_str": "VALUE = 1\n"}],
+            }
+        ),
+    )
+    assert not with_eof.error and "trailing newline" not in with_eof.content
+
+    empty_file = await create_tools.dispatch(
+        "edit",
+        json.dumps(
+            {
+                "path": "src/orders_api/empty.py",
+                "operation": "create",
+                "content": "",
+            }
+        ),
+    )
+    assert not empty_file.error and "trailing newline" not in empty_file.content

@@ -259,3 +259,28 @@ def test_mcp_requests(sample_plan: Plan) -> None:
         ResumePlanRequest(run_id="run", expected_revision=1, extend_budget_s=-1)
     with pytest.raises(ValidationError):
         UpdatePlanRequest(run_id="run", expected_revision=1, remaining_steps=(), reason="none")
+
+
+def test_docker_check_commands_config(config_file: Path) -> None:
+    assert load_config(config_file).docker.check_commands == ()
+    base = config_file.read_text()
+    config_file.write_text(
+        base.replace(
+            "check_commands = []",
+            'check_commands = [["ruff", "check", "."], ["ruff", "format", "--check", "."]]',
+        )
+    )
+    cfg = load_config(config_file)
+    assert cfg.docker.check_commands == (
+        ("ruff", "check", "."),
+        ("ruff", "format", "--check", "."),
+    )
+
+    for bad_line in (
+        "check_commands = [[]]",
+        'check_commands = [[""]]',
+        'check_commands = [["python\\u0000"]]',
+    ):
+        config_file.write_text(base.replace("check_commands = []", bad_line))
+        with pytest.raises(ValidationError):
+            load_config(config_file)

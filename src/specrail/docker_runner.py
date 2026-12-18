@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from specrail._harness_reporter import SENTINEL
 from specrail.config import DockerConfig
@@ -76,6 +76,19 @@ def _tail(text: str) -> str:
     return "\n".join(lines)[-_TAIL:]
 
 
+@dataclass(frozen=True, slots=True)
+class CheckResult:
+    argv: tuple[str, ...]
+    returncode: int
+    timed_out: bool
+    output: str
+
+
+@runtime_checkable
+class CheckRunner(Protocol):
+    async def run_check(self, snapshot: Path, argv: Sequence[str]) -> CheckResult: ...
+
+
 class PytestRunner(Protocol):
     async def run(self, snapshot: Path, nodeids: Sequence[str]) -> RunnerResult: ...
     async def kill(self) -> None: ...
@@ -131,6 +144,14 @@ class DockerRunner:
             "TMPDIR=/tmp",
             "-e",
             "HOME=/tmp",
+            "-e",
+            "XDG_CACHE_HOME=/tmp/.cache",
+            "-e",
+            "PYTHONPYCACHEPREFIX=/tmp/.pycache",
+            "-e",
+            "RUFF_CACHE_DIR=/tmp/.ruff_cache",
+            "-e",
+            "MYPY_CACHE_DIR=/tmp/.mypy_cache",
             "-e",
             "PYTHONDONTWRITEBYTECODE=1",
             "-e",
@@ -195,6 +216,19 @@ class DockerRunner:
             returncode=code,
             timed_out=timed_out,
             output_tail=_tail(out + ("\n" + err if err else "")),
+        )
+
+    async def run_check(self, snapshot: Path, argv: Sequence[str]) -> CheckResult:
+        cmd = tuple(argv)
+        if not cmd or any(not arg or "\0" in arg for arg in cmd):
+            raise ValueError("Refusing empty or NUL check command")
+        code, out, err, timed_out = await self._execute(snapshot, cmd)
+        combined = out if not err else (f"{out}\n{err}" if out else err)
+        return CheckResult(
+            argv=cmd,
+            returncode=code,
+            timed_out=timed_out,
+            output=combined[-_TAIL:].strip(),
         )
 
     async def check_import(self, snapshot: Path, module: str) -> str:

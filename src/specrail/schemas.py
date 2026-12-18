@@ -223,7 +223,7 @@ class VerificationReport(Contract):
 
 class GateResult(Contract):
     outcome: Literal["passed", "failed", "infra_error", "flaky", "no_change"]
-    stage: Literal["scope", "syntax", "focused", "regression", "timeout", "complete"]
+    stage: Literal["scope", "syntax", "focused", "regression", "checks", "timeout", "complete"]
     summary: str
     focused: VerificationReport | None = None
     regression: VerificationReport | None = None

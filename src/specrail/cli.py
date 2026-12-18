@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -157,18 +158,34 @@ async def _check_env(cfg: ProjectConfig) -> list[tuple[str, bool, str]]:
 
     if image is not None:
         snapshot = None
+        step_label = "import location"
         try:
             snapshot = await snapshot_commit(cfg.repo_path, "HEAD", {})
-            located = await DockerRunner(cfg.docker).check_import(
-                snapshot, cfg.docker.verify_import_module
-            )
+            runner = DockerRunner(cfg.docker)
+            located = await runner.check_import(snapshot, cfg.docker.verify_import_module)
             roots = [f"{cfg.docker.workdir}/{p}/" for p in cfg.docker.python_import_paths]
             ok = any(located.startswith(root) for root in roots)
-            results.append(
-                ("import location", ok, located + ("" if ok else " (not the mounted source!)"))
-            )
+            results.append((step_label, ok, located + ("" if ok else " (not the mounted source!)")))
+            for check_cmd in cfg.docker.check_commands:
+                step_label = f"check: {shlex.join(check_cmd)}"
+                try:
+                    res = await runner.run_check(snapshot, check_cmd)
+                except InfrastructureError as exc:
+                    results.append((step_label, False, str(exc)))
+                    continue
+                cmd_ok = res.returncode == 0 and not res.timed_out
+                detail = (
+                    "ok"
+                    if cmd_ok
+                    else (
+                        "timed out"
+                        if res.timed_out
+                        else f"exit {res.returncode}: {(res.output.splitlines()[0] if res.output else 'failed')}"
+                    )
+                )
+                results.append((step_label, cmd_ok, detail))
         except InfrastructureError as exc:
-            results.append(("import location", False, str(exc)))
+            results.append((step_label, False, str(exc)))
         finally:
             if snapshot is not None:
                 shutil.rmtree(snapshot, ignore_errors=True)

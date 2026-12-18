@@ -551,6 +551,17 @@ class Coordinator:
                     run.run_id, PauseReason.BASELINE_FAILED, _report_summary("Baseline", report)
                 )
                 return False
+            if self.config.docker.check_commands:
+                run_checks = getattr(self.verifier, "run_checks", None)
+                if callable(run_checks):
+                    check_failure = await run_checks(run.worktree_path)
+                    if check_failure:
+                        self._pause(
+                            run.run_id,
+                            PauseReason.BASELINE_FAILED,
+                            f"Baseline project checks failed:\n{check_failure}",
+                        )
+                        return False
             self.storage.update_run(run.run_id, baseline_tests_json=report.model_dump_json())
         return True
 
